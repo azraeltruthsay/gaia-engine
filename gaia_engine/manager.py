@@ -1118,12 +1118,20 @@ class EngineManager:
                 # Extract enable_thinking from chat_template_kwargs
                 template_kwargs = req_data.get("chat_template_kwargs", {})
                 enable_thinking = template_kwargs.get("enable_thinking", True)
-                result = cpp.generate_json(
-                    messages, max_tokens, temperature, top_p,
-                    enable_thinking=enable_thinking,
-                    repetition_penalty=_repetition_penalty(req_data),
-                    session_id=req_data.get("session_id", ""),
-                )
+                # gqqd: the conversation's own turn is the context a gear
+                # shift carries (the client marks it "continuity": true)
+                if hasattr(cpp, "continuity_request"):
+                    cpp.continuity_request(bool(req_data.get("continuity")))
+                try:
+                    result = cpp.generate_json(
+                        messages, max_tokens, temperature, top_p,
+                        enable_thinking=enable_thinking,
+                        repetition_penalty=_repetition_penalty(req_data),
+                        session_id=req_data.get("session_id", ""),
+                    )
+                finally:
+                    if hasattr(cpp, "continuity_request"):
+                        cpp.continuity_request(False)
                 # gaia_cpp can't stop on strings; honour `stop` afterwards
                 # so callers get the same text as from the torch worker.
                 if req_data.get("stop"):
@@ -1540,11 +1548,17 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
                     write_fn=write_fn, repetition_penalty=_repetition_penalty(req_data),
                 )
             else:
-                cpp.stream_to_writer(
-                    messages, max_tokens, temperature, top_p, session_id,
-                    write_fn=write_fn,
-                    repetition_penalty=_repetition_penalty(req_data),
-                )
+                if hasattr(cpp, "continuity_request"):   # gqqd
+                    cpp.continuity_request(bool(req_data.get("continuity")))
+                try:
+                    cpp.stream_to_writer(
+                        messages, max_tokens, temperature, top_p, session_id,
+                        write_fn=write_fn,
+                        repetition_penalty=_repetition_penalty(req_data),
+                    )
+                finally:
+                    if hasattr(cpp, "continuity_request"):
+                        cpp.continuity_request(False)
 
         except Exception as e:
             logger.warning("cpp stream error: %s", e)

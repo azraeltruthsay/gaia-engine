@@ -18,7 +18,7 @@ import os
 import threading
 import uuid
 from datetime import datetime, timezone
-from typing import Iterator, List, Optional
+from typing import Iterator, List, Optional, Tuple
 
 import numpy as np
 
@@ -223,7 +223,9 @@ class GaiaCppBackendAdapter:
         # GAIA_CPP_SNAPSHOT_MIN_TOKENS the shortest prompt read kept (ojwf);
         # GAIA_CPP_KV_BASELINE names a saved state to load at start.
         self._kv_control = hasattr(self._backend, "kv_stats")  # older .so: no KV API
-        self._last_prompt = ""   # gqqd: the context the clutch exports
+        self._last_prompt = ""      # gqqd: the last text prompt (fallback)
+        self._context_prompt = ""   # gqqd: the last conversation turn's prompt
+        self._ctx_local = threading.local()
         if self._kv_control:
             reuse = os.environ.get("GAIA_CPP_PREFIX_REUSE", "1") != "0"
             self._backend.set_prefix_reuse(reuse)
@@ -386,7 +388,7 @@ class GaiaCppBackendAdapter:
     def export_context(self) -> dict:
         """The context to carry across a gear shift, in the shape the torch
         engine's /cache/export_context returns."""
-        text = getattr(self, "_last_prompt", "") or ""
+        text, source = self._carried_text()
         tokens = 0
         if self._kv_control:
             try:
@@ -394,7 +396,7 @@ class GaiaCppBackendAdapter:
             except Exception:
                 tokens = 0
         return {"ok": bool(text), "prefix_text": text, "prefix_tokens": tokens,
-                "segments": {}, "segment_count": 0, "source": "gaia_cpp:last_prompt"}
+                "segments": {}, "segment_count": 0, "source": source}
 
     def _continuity_base(self) -> Optional[str]:
         if os.environ.get("GAIA_CPP_CONTINUITY", "1") == "0":
@@ -412,7 +414,7 @@ class GaiaCppBackendAdapter:
         base = self._continuity_base()
         if base is None or not self._kv_control:
             return {"ok": False, "reason": "disabled"}
-        text = getattr(self, "_last_prompt", "") or ""
+        text, _ = self._carried_text()
         n = self.save_kv(base + ".kvstate")
         if text:
             os.makedirs(os.path.dirname(base), exist_ok=True)
@@ -428,7 +430,7 @@ class GaiaCppBackendAdapter:
         n = self.load_kv(base + ".kvstate") if os.path.exists(base + ".kvstate") else 0
         try:
             with open(base + ".prompt.txt", encoding="utf-8") as f:
-                self._last_prompt = f.read()
+                self._context_prompt = f.read()
         except OSError:
             pass
         return {"ok": n > 0, "tokens": n, "path": base}
@@ -799,7 +801,24 @@ class GaiaCppBackendAdapter:
         prompt = self._render_prompt(messages, enable_thinking=enable_thinking, media=media)
         if not media:
             self._last_prompt = prompt
+            if getattr(getattr(self, "_ctx_local", None), "continuity", False):
+                self._context_prompt = prompt
         return prompt
+
+    def continuity_request(self, on: bool) -> None:
+        """Mark the requests on this thread as the conversation's own turn
+        (the client sends "continuity": true); their prompt is the context
+        carried across a gear shift, rather than whichever internal check
+        ran last."""
+        if not hasattr(self, "_ctx_local"):
+            self._ctx_local = threading.local()
+        self._ctx_local.continuity = bool(on)
+
+    def _carried_text(self) -> Tuple[str, str]:
+        ctx = getattr(self, "_context_prompt", "") or ""
+        if ctx:
+            return ctx, "gaia_cpp:conversation"
+        return getattr(self, "_last_prompt", "") or "", "gaia_cpp:last_prompt"
 
     def _render_prompt(self, messages: list, enable_thinking: bool = True,
                        media: Optional[list] = None) -> str:

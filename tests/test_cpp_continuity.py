@@ -45,6 +45,7 @@ def _adapter(model_path="", fake=None):
     a._kv_control = True
     a._kv_last = {}
     a._last_prompt = ""
+    a._context_prompt = ""
     a.model_path = model_path
     return a
 
@@ -71,6 +72,7 @@ def test_export_context_has_the_torch_engine_shape():
     a._last_prompt = "system...user: hi"
     out = a.export_context()
     assert out["ok"] and out["prefix_text"] == "system...user: hi"
+    assert out["source"] == "gaia_cpp:last_prompt"
     assert out["prefix_tokens"] == 300 and out["segments"] == {}
     assert _adapter().export_context()["ok"] is False      # nothing held yet
 
@@ -86,7 +88,7 @@ def test_save_then_restore_round_trip(tmp_path, cdir):
 
     b = _adapter(str(model))
     restored = b.restore_continuity()
-    assert restored["ok"] and b._last_prompt == "what she was holding"
+    assert restored["ok"] and b.export_context()["prefix_text"] == "what she was holding"
     assert b._backend.loaded == [str(cdir / "Gemma4-12B-Q6_K.kvstate")]
 
 
@@ -142,3 +144,26 @@ def test_manager_saves_continuity_on_release(tmp_path, cdir):
     m.backend = "cpp"
     out = m.stop_worker()
     assert out["ok"] and (cdir / "m.kvstate").exists() and (cdir / "m.prompt.txt").exists()
+
+
+def test_the_conversation_turn_wins_over_internal_checks():
+    """The prompt carried is the conversation's turn (marked continuity),
+    not whichever internal check ran last."""
+    a = _adapter()
+    a._render_prompt = lambda messages, enable_thinking=True, media=None: messages[0]["content"]
+    a.continuity_request(True)
+    a._build_prompt([{"role": "user", "content": "the conversation"}])
+    a.continuity_request(False)
+    a._build_prompt([{"role": "user", "content": "pre-send check"}])
+    out = a.export_context()
+    assert out["prefix_text"] == "the conversation" and out["source"] == "gaia_cpp:conversation"
+
+
+def test_the_flag_is_per_thread():
+    a = _adapter()
+    a._render_prompt = lambda messages, enable_thinking=True, media=None: messages[0]["content"]
+    a.continuity_request(True)
+    t = threading.Thread(target=lambda: a._build_prompt([{"role": "user", "content": "other thread"}]))
+    t.start()
+    t.join()
+    assert a._context_prompt == ""

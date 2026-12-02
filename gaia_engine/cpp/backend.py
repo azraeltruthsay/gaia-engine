@@ -223,6 +223,7 @@ class GaiaCppBackendAdapter:
         # GAIA_CPP_SNAPSHOT_MIN_TOKENS the shortest prompt read kept (ojwf);
         # GAIA_CPP_KV_BASELINE names a saved state to load at start.
         self._kv_control = hasattr(self._backend, "kv_stats")  # older .so: no KV API
+        self._last_prompt = ""   # gqqd: the context the clutch exports
         if self._kv_control:
             reuse = os.environ.get("GAIA_CPP_PREFIX_REUSE", "1") != "0"
             self._backend.set_prefix_reuse(reuse)
@@ -373,6 +374,64 @@ class GaiaCppBackendAdapter:
         else:
             logger.warning("gaia_cpp: KV state %s did not load", path)
         return n
+
+    # ── Continuity (gqqd) ───────────────────────────────────────────────
+    # What she was holding survives a release (unload, gear shift, sleep,
+    # shutdown): the live KV and the text of the last prompt are saved under
+    # GAIA_CPP_CONTINUITY_DIR, keyed by the model file (its resolved path),
+    # so a state is only ever loaded back into the model that made it. The
+    # text is what /cache/export_context hands the orchestrator's clutch, to
+    # replay into the other gear's model (whose KV isn't interchangeable).
+
+    def export_context(self) -> dict:
+        """The context to carry across a gear shift, in the shape the torch
+        engine's /cache/export_context returns."""
+        text = getattr(self, "_last_prompt", "") or ""
+        tokens = 0
+        if self._kv_control:
+            try:
+                tokens = int(self.kv_stats().get("cached_tokens", 0))
+            except Exception:
+                tokens = 0
+        return {"ok": bool(text), "prefix_text": text, "prefix_tokens": tokens,
+                "segments": {}, "segment_count": 0, "source": "gaia_cpp:last_prompt"}
+
+    def _continuity_base(self) -> Optional[str]:
+        if os.environ.get("GAIA_CPP_CONTINUITY", "1") == "0":
+            return None
+        d = os.environ.get("GAIA_CPP_CONTINUITY_DIR", "/shared/kv_states/continuity")
+        model = getattr(self, "model_path", "") or ""
+        if not model:
+            return None
+        real = os.path.realpath(model)
+        key = os.path.basename(real).replace(".gguf", "")
+        return os.path.join(d, key)
+
+    def save_continuity(self) -> dict:
+        """Save the live KV and the last prompt for this model file."""
+        base = self._continuity_base()
+        if base is None or not self._kv_control:
+            return {"ok": False, "reason": "disabled"}
+        text = getattr(self, "_last_prompt", "") or ""
+        n = self.save_kv(base + ".kvstate")
+        if text:
+            os.makedirs(os.path.dirname(base), exist_ok=True)
+            with open(base + ".prompt.txt", "w", encoding="utf-8") as f:
+                f.write(text)
+        return {"ok": n > 0, "tokens": n, "path": base}
+
+    def restore_continuity(self) -> dict:
+        """Load this model file's saved KV and last prompt, if there are any."""
+        base = self._continuity_base()
+        if base is None or not self._kv_control:
+            return {"ok": False, "reason": "disabled"}
+        n = self.load_kv(base + ".kvstate") if os.path.exists(base + ".kvstate") else 0
+        try:
+            with open(base + ".prompt.txt", encoding="utf-8") as f:
+                self._last_prompt = f.read()
+        except OSError:
+            pass
+        return {"ok": n > 0, "tokens": n, "path": base}
 
     def _log_reuse(self, result) -> None:
         if self._kv_control and result.prompt_tokens:
@@ -735,6 +794,15 @@ class GaiaCppBackendAdapter:
 
     def _build_prompt(self, messages: list, enable_thinking: bool = True,
                       media: Optional[list] = None) -> str:
+        """Render the prompt and remember it, when it is text only, as the
+        context the clutch exports (gqqd)."""
+        prompt = self._render_prompt(messages, enable_thinking=enable_thinking, media=media)
+        if not media:
+            self._last_prompt = prompt
+        return prompt
+
+    def _render_prompt(self, messages: list, enable_thinking: bool = True,
+                       media: Optional[list] = None) -> str:
         """Build formatted prompt for the model family.
 
         Currently supports ChatML (Qwen) and Gemma 4 turn format.

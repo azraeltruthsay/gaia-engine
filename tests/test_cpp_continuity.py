@@ -1,0 +1,144 @@
+"""gqqd: continuity on gaia_cpp.
+
+The orchestrator's clutch asks /cache/export_context for the context to
+replay into the other gear's model; gaia_cpp answered "path not found", so
+every gear shift since Core moved to gaia_cpp started cold. And nothing saved
+gaia_cpp's KV, so Core's never survived a restart or sleep. Now the adapter
+remembers the last text prompt, exports it, and saves/restores its KV per
+model file on release/load.
+"""
+
+import json
+import os
+import threading
+
+import pytest
+
+backend = pytest.importorskip("gaia_engine.cpp.backend")
+from gaia_engine.manager import EngineManager  # noqa: E402
+
+
+class FakeKv:
+    def __init__(self, tokens=300):
+        self.tokens = tokens
+        self.saved = []
+        self.loaded = []
+
+    def kv_stats(self):
+        return {"prefix_reuse": True, "cached_tokens": self.tokens, "snapshot_slots": 2}
+
+    def save_state(self, path):
+        with open(path, "wb") as f:
+            f.write(b"kv")
+        self.saved.append(path)
+        return self.tokens
+
+    def load_state(self, path):
+        self.loaded.append(path)
+        return self.tokens
+
+
+def _adapter(model_path="", fake=None):
+    a = object.__new__(backend.GaiaCppBackendAdapter)
+    a._backend = fake or FakeKv()
+    a._request_lock = threading.Lock()
+    a._kv_control = True
+    a._kv_last = {}
+    a._last_prompt = ""
+    a.model_path = model_path
+    return a
+
+
+@pytest.fixture
+def cdir(tmp_path, monkeypatch):
+    d = tmp_path / "continuity"
+    monkeypatch.setenv("GAIA_CPP_CONTINUITY_DIR", str(d))
+    monkeypatch.delenv("GAIA_CPP_CONTINUITY", raising=False)
+    return d
+
+
+def test_text_prompts_are_remembered_media_prompts_are_not():
+    a = _adapter()
+    a._render_prompt = lambda messages, enable_thinking=True, media=None: "<turn>" + messages[0]["content"]
+    a._build_prompt([{"role": "user", "content": "hello"}])
+    assert a._last_prompt == "<turn>hello"
+    a._build_prompt([{"role": "user", "content": "look"}], media=[b"img"])
+    assert a._last_prompt == "<turn>hello"
+
+
+def test_export_context_has_the_torch_engine_shape():
+    a = _adapter()
+    a._last_prompt = "system...user: hi"
+    out = a.export_context()
+    assert out["ok"] and out["prefix_text"] == "system...user: hi"
+    assert out["prefix_tokens"] == 300 and out["segments"] == {}
+    assert _adapter().export_context()["ok"] is False      # nothing held yet
+
+
+def test_save_then_restore_round_trip(tmp_path, cdir):
+    model = tmp_path / "Gemma4-12B-Q6_K.gguf"
+    model.write_bytes(b"m")
+    a = _adapter(str(model))
+    a._last_prompt = "what she was holding"
+    saved = a.save_continuity()
+    assert saved["ok"] and saved["tokens"] == 300
+    assert (cdir / "Gemma4-12B-Q6_K.prompt.txt").read_text() == "what she was holding"
+
+    b = _adapter(str(model))
+    restored = b.restore_continuity()
+    assert restored["ok"] and b._last_prompt == "what she was holding"
+    assert b._backend.loaded == [str(cdir / "Gemma4-12B-Q6_K.kvstate")]
+
+
+def test_state_is_keyed_by_the_real_model_file(tmp_path, cdir):
+    """core.gguf is a symlink: a new bake behind it must not load the old KV,
+    and the GPU and CPU files keep separate states."""
+    old = tmp_path / "Core-v2-Q4_K_M.gguf"
+    old.write_bytes(b"m")
+    link = tmp_path / "core.gguf"
+    os.symlink(old, link)
+    a = _adapter(str(link))
+    a._last_prompt = "x"
+    assert a.save_continuity()["path"].endswith("Core-v2-Q4_K_M")
+    new = tmp_path / "Core-v3-Q4_K_M.gguf"
+    new.write_bytes(b"m")
+    os.remove(link)
+    os.symlink(new, link)
+    b = _adapter(str(link))
+    assert b.restore_continuity()["ok"] is False and b._backend.loaded == []
+
+
+def test_switched_off_or_no_model(tmp_path, cdir, monkeypatch):
+    assert _adapter("").save_continuity()["ok"] is False
+    monkeypatch.setenv("GAIA_CPP_CONTINUITY", "0")
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"m")
+    assert _adapter(str(model)).save_continuity() == {"ok": False, "reason": "disabled"}
+
+
+def test_manager_serves_export_context():
+    m = EngineManager.__new__(EngineManager)
+    m._op_lock = threading.RLock()
+    m._loading = None
+    m._adapter_paths = {}
+    a = _adapter()
+    a._last_prompt = "carry me"
+    status, _, out = m._proxy_cpp("POST", "/cache/export_context", b"{}", a)
+    assert status == 200 and json.loads(out)["prefix_text"] == "carry me"
+
+
+def test_manager_saves_continuity_on_release(tmp_path, cdir):
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"m")
+    a = _adapter(str(model))
+    a._last_prompt = "held"
+    m = EngineManager.__new__(EngineManager)
+    m._lock = threading.Lock()
+    m._cpp_backend = a
+    m.model_path = str(model)
+    m.worker_process = None
+    m.worker_port = None
+    m.device = "cpu"
+    m.backend = "cpp"
+    out = m.stop_worker()
+    assert out["ok"] and (cdir / "m.kvstate").exists() and (cdir / "m.prompt.txt").exists()

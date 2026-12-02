@@ -270,6 +270,14 @@ class EngineManager:
                             prompt_format=prompt_format,
                             n_threads_batch=GGUF_THREADS_BATCH,
                         )
+                        # gqqd: pick up where this model left off
+                        try:
+                            restored = cpp.restore_continuity()
+                            if restored.get("ok"):
+                                logger.info("Continuity restored: %d tokens from %s",
+                                            restored["tokens"], restored["path"])
+                        except Exception as e:
+                            logger.warning("Continuity restore failed: %s", e)
                         self._cpp_backend = cpp
                         self.worker_port = None
                         self.model_path = model_path
@@ -390,6 +398,13 @@ class EngineManager:
             if self._cpp_backend is not None:
                 old_model = self.model_path
                 logger.info("Releasing gaia_cpp backend for %s", old_model)
+                # gqqd: what she was holding survives the release
+                try:
+                    saved = self._cpp_backend.save_continuity()
+                    if saved.get("ok"):
+                        logger.info("Continuity saved: %d tokens -> %s", saved["tokens"], saved["path"])
+                except Exception as e:
+                    logger.warning("Continuity save failed: %s", e)
                 try:
                     del self._cpp_backend
                 except Exception:
@@ -1142,6 +1157,10 @@ class EngineManager:
         #   cpp native: {"adapter_path": "/path/to/adapter.gguf", "scale": 1.0}
         #   unified:    {"name": "adapter_name", "path": "/path/to/adapter/dir"}
         #               (auto-finds adapter.gguf in the directory)
+        # ── Neural Handoff (gqqd): the context the clutch replays ────────────
+        if path == "/cache/export_context" and method in ("GET", "POST"):
+            return (200, ct, json.dumps(cpp.export_context()).encode())
+
         # ── KV cache control (d12t) ─────────────────────────────────────────
         # GET /kv/stats · POST /kv/clear · POST /kv/save {"name"} · POST
         # /kv/load {"name"}. States live under GAIA_CPP_KV_DIR as

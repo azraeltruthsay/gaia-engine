@@ -2151,6 +2151,33 @@ class GAIAEngine:
         inputs = {k: v.to(device) if hasattr(v, "to") else v for k, v in inputs.items()}
         return inputs
 
+    def read_hidden(self, messages: list, layers=None, enable_thinking: bool = False) -> dict:
+        """The last prompt token's hidden state for chosen layers, read-only
+        (d3px): {"layers": {layer: [float, ...]}, "prompt_tokens", "n_embd"}.
+        Same shape as gaia_cpp's /hidden/read, so the reading organ's probes
+        work on this engine too: in gear 2 Prime runs here on the GPU and
+        couldn't read at all (2026-12-06). Layer i is the output of block i;
+        default every fourth and the last, as gaia_cpp."""
+        import torch
+        if any(not isinstance(m.get("content"), str) for m in messages or []):
+            raise ValueError("hidden/read takes text messages only")
+        with self._lock:
+            _require_cuda_healthy(self.device)
+            prompt = self.formatter.format_conversation(messages, enable_thinking=enable_thinking)
+            ids = self.tokenizer.encode(prompt, return_tensors="pt").to(self.model.device)
+            with torch.no_grad():
+                out = self.model(ids, use_cache=False, output_hidden_states=True)
+            hs = out.hidden_states
+            n_layers = len(hs) - 1
+            want = [int(x) for x in layers] if layers else sorted(set(range(0, n_layers, 4)) | {n_layers - 1})
+            bad = [x for x in want if not 0 <= x < n_layers]
+            if bad:
+                raise ValueError(f"layers out of range 0..{n_layers - 1}: {bad}")
+            got = {x: hs[x + 1][0, -1].float().cpu().tolist() for x in want}
+            n_embd = int(hs[0].shape[-1])
+            del out, hs
+        return {"layers": got, "prompt_tokens": int(ids.shape[1]), "n_embd": n_embd}
+
     def generate(self, messages: list, max_tokens: int = 512,
                  temperature: float = 0.7, top_p: float = 0.9,
                  skip_prefix: bool = False,
@@ -3346,6 +3373,18 @@ class EngineHandler(BaseHTTPRequestHandler):
                 from gaia_engine.thought_composer import estimate_composed_size
                 est = estimate_composed_size(primary["kv"], secondary["kv"], b.get("shared_prefix", 0))
                 self._json({"ok": True, "estimate": est})
+        elif self.path == "/hidden/read":
+            # d3px: same request and reply as gaia_cpp's /hidden/read
+            b = self._body()
+            try:
+                self._json(_engine.read_hidden(
+                    b.get("messages", []), b.get("layers"),
+                    enable_thinking=bool((b.get("chat_template_kwargs") or {}).get("enable_thinking", False))))
+            except ValueError as e:
+                self._json({"error": str(e)}, 400)
+            except Exception as e:
+                logger.error("hidden read error: %s", e)
+                self._json({"error": str(e)}, 500)
         elif self.path == "/polygraph/enable":
             _engine.monitor.enabled = True
             self._json({"ok": True})

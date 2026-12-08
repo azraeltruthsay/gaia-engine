@@ -289,7 +289,8 @@ class EngineManager:
                         self.model_path = model_path
                         self.device = device
                         self.backend = 'cpp'
-                        logger.info("GGUF loaded via gaia_cpp (in-process, gpu_layers=%d): %s",
+                        logger.info("GGUF loaded via gaia_cpp (%s, gpu_layers=%d): %s",
+                                    "child process" if cls is CppProcessBackend else "in-process",
                                     n_gpu_layers, model_path)
                         return {"ok": True, "model": model_path, "backend": "cpp", "model_loaded": True}
                 except Exception as e:

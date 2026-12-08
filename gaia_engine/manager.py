@@ -261,8 +261,14 @@ class EngineManager:
                 try:
                     from gaia_engine.cpp import is_available, GaiaCppBackendAdapter
                     if is_available():
-                        cpp = GaiaCppBackendAdapter(
-                            model_path,
+                        # A GPU load runs in a child process, so its release
+                        # frees the CUDA context too (8xr4.28.7). CPU loads
+                        # stay here: they never touch CUDA.
+                        from gaia_engine.cpp.process import CppProcessBackend, process_enabled
+                        cls = (CppProcessBackend if n_gpu_layers > 0 and process_enabled()
+                               else GaiaCppBackendAdapter)
+                        cpp = cls(
+                            model_path=model_path,
                             n_gpu_layers=n_gpu_layers,
                             n_ctx=ctx_size,
                             n_threads=threads,
@@ -405,6 +411,12 @@ class EngineManager:
                         logger.info("Continuity saved: %d tokens -> %s", saved["tokens"], saved["path"])
                 except Exception as e:
                     logger.warning("Continuity save failed: %s", e)
+                close = getattr(self._cpp_backend, "close", None)
+                if close is not None:  # a GPU child: its exit frees the CUDA context
+                    try:
+                        close()
+                    except Exception as e:
+                        logger.warning("gaia_cpp child close failed: %s", e)
                 try:
                     del self._cpp_backend
                 except Exception:

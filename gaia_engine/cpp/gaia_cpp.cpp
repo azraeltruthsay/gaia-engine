@@ -163,7 +163,10 @@ public:
         llama_backend_init();
         if (n_gpu_layers != 0 && !gaia_gpu_visible())
             throw std::runtime_error("GPU load asked for, but this process sees no GPU");
-        const size_t gpu_free0 = gaia_gpu_free_bytes();
+        // Measure only a GPU load: asking a device for its free memory creates
+        // the process's CUDA context (259 MB measured, 8xr4.28.7), which a CPU
+        // load must never pay. Same guard on every measurement below.
+        const size_t gpu_free0 = n_gpu_layers != 0 ? gaia_gpu_free_bytes() : 0;
 
         // ── Model params ────────────────────────────────────────────────────
         llama_model_params mparams = llama_model_default_params();
@@ -223,7 +226,7 @@ public:
             llama_model_free(model_);
             throw std::runtime_error("Failed to create llama context");
         }
-        vram_main_ = gaia_gpu_delta(gpu_free0);
+        vram_main_ = n_gpu_layers != 0 ? gaia_gpu_delta(gpu_free0) : 0;
     }
 
     ~LlamaCppBackend() {
@@ -339,7 +342,7 @@ public:
     std::string enable_mtp(const std::string& draft_path, int n_max) {
         std::lock_guard<std::mutex> lock(inference_mtx_);
         _free_mtp();
-        const size_t gpu_free0 = gaia_gpu_free_bytes();
+        const size_t gpu_free0 = n_gpu_layers_ != 0 ? gaia_gpu_free_bytes() : 0;
 
         llama_model_params mparams = llama_model_default_params();
         mparams.n_gpu_layers = n_gpu_layers_;
@@ -387,7 +390,7 @@ public:
 
         mtp_n_max_ = sp.draft.n_max;
         mtp_path_ = draft_path;
-        vram_mtp_ = gaia_gpu_delta(gpu_free0);
+        vram_mtp_ = n_gpu_layers_ != 0 ? gaia_gpu_delta(gpu_free0) : 0;
         _invalidate_kv();
         return "";
     }

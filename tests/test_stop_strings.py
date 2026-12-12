@@ -150,3 +150,48 @@ def test_stream_without_native_thinking_sends_no_opener():
 def test_stream_native_thinking_on_gemma_has_its_own_channel():
     _, _, text = _native_stream(family="gemma4")
     assert text == SCRIPT
+
+
+# ── thinking budget: a thought that used its budget is closed ──────────────
+CLOSE = SCRIPT.index("<")  # stands in for </think> in this vocabulary
+
+
+class ClosingTokenizer(CharTokenizer):
+    unk_token_id = -7
+
+    def convert_tokens_to_ids(self, tok):
+        return CLOSE if tok == "</think>" else self.unk_token_id
+
+
+def _budget_stream(budget, native=True):
+    eng = _engine()
+    eng.tokenizer = ClosingTokenizer()
+    chunks = list(eng.generate_stream([{"role": "user", "content": "hi"}], max_tokens=200,
+                                      temperature=0, native_thinking=native,
+                                      thinking_budget=budget))
+    return "".join(c["choices"][0].get("delta", {}).get("content", "") for c in chunks)
+
+
+def test_thought_is_closed_when_its_budget_is_used():
+    # three thought tokens, then the closing marker in place of the fourth;
+    # after that the model writes on as it would have.
+    assert _budget_stream(3) == "<think>\n" + "Sur" + "<" + SCRIPT[4:]
+
+
+def test_no_budget_or_no_thinking_leaves_the_stream_alone():
+    assert _budget_stream(0) == "<think>\n" + SCRIPT
+    assert _budget_stream(3, native=False) == SCRIPT
+
+
+def test_a_thought_closed_by_the_model_is_not_closed_again():
+    # The model writes its own close at token 6; a budget of 10 never fires.
+    assert _budget_stream(10) == "<think>\n" + SCRIPT
+
+
+def test_budget_read_from_the_request():
+    from gaia_engine.core import _thinking_budget
+    assert _thinking_budget({"chat_template_kwargs": {"thinking_budget": 3072}}) == 3072
+    assert _thinking_budget({"thinking_budget": "512"}) == 512
+    assert _thinking_budget({}) == 0
+    assert _thinking_budget({"thinking_budget": "lots"}) == 0
+    assert _thinking_budget({"thinking_budget": -5}) == 0

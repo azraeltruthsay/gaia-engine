@@ -1163,6 +1163,25 @@ def always_bos(tokenizer) -> bool:
         return False
 
 
+def _close_thought_at_budget(next_id, generated, budget, thinking, close_id):
+    """A thought that has used its budget is closed: the next token becomes
+    the thought's closing marker, so the rest of max_tokens is the answer's.
+    `thinking` is True while a native thought is open. Budget 0 = no cap."""
+    if budget and thinking and close_id is not None and close_id >= 0 and len(generated) >= budget:
+        return torch.full_like(next_id, close_id)
+    return next_id
+
+
+def _thinking_budget(body: dict) -> int:
+    """A request's thinking budget in tokens: chat_template_kwargs
+    thinking_budget, else top-level thinking_budget; 0 when absent or bad."""
+    raw = (body.get("chat_template_kwargs") or {}).get("thinking_budget", body.get("thinking_budget"))
+    try:
+        return max(0, int(raw or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
 class GAIAEngine:
     """The GAIA Inference Engine — self-aware inference for a sovereign AI.
 
@@ -2185,7 +2204,8 @@ class GAIAEngine:
                  repetition_penalty: float = 1.1,
                  stop=None, include_stop_str_in_output: bool = False,
                  native_thinking: bool = False,
-                 session_id: str = "", turn_id: str = "") -> dict:
+                 session_id: str = "", turn_id: str = "",
+                 thinking_budget: int = 0) -> dict:
         """Generate a chat completion with full introspection.
 
         Args:
@@ -2570,6 +2590,9 @@ class GAIAEngine:
                     _entropy_sum += -(probs * torch.log(probs + 1e-10)).sum().item()
                     _entropy_count += 1
                     next_id = logits.argmax(dim=-1, keepdim=True)
+                next_id = _close_thought_at_budget(next_id, generated, thinking_budget,
+                                                   native_thinking and not _thought_closed,
+                                                   _think_close_id)
 
                 token = next_id.item()
                 if token in _eos_only:
@@ -2689,7 +2712,8 @@ class GAIAEngine:
                          temperature: float = 0.7, top_p: float = 0.9,
                          session_id: str = "", stop=None,
                          include_stop_str_in_output: bool = False,
-                         native_thinking: bool = False, turn_id: str = ""):
+                         native_thinking: bool = False, turn_id: str = "",
+                         thinking_budget: int = 0):
         """Generate a chat completion with per-token streaming.
 
         Yields dicts with delta content for each token, compatible with
@@ -2848,6 +2872,9 @@ class GAIAEngine:
                         next_id = torch.multinomial(F.softmax(scaled, dim=-1), 1)
                 else:
                     next_id = logits.argmax(dim=-1, keepdim=True)
+                next_id = _close_thought_at_budget(next_id, generated, thinking_budget,
+                                                   native_thinking and not _thought_closed,
+                                                   _think_close_id)
 
                 token = next_id.item()
                 if token in _eos_only:
@@ -3237,6 +3264,7 @@ class EngineHandler(BaseHTTPRequestHandler):
                         stop=b.get("stop"),
                         include_stop_str_in_output=bool(b.get("include_stop_str_in_output")),
                         native_thinking=bool((b.get("chat_template_kwargs") or {}).get("native_thinking")),
+                        thinking_budget=_thinking_budget(b),
                         session_id=b.get("session_id", ""), turn_id=b.get("turn_id", "")):
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                         self.wfile.flush()
@@ -3264,6 +3292,7 @@ class EngineHandler(BaseHTTPRequestHandler):
                         # explicit opt-in: the client defaults enable_thinking
                         # to True on every request, so it can't mean "think"
                         native_thinking=bool(_template_kwargs.get("native_thinking")),
+                        thinking_budget=_thinking_budget(b),
                         session_id=b.get("session_id", ""), turn_id=b.get("turn_id", ""))
                     self._json(result)
             except GPUUnavailableError as e:

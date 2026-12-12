@@ -195,3 +195,29 @@ def test_budget_read_from_the_request():
     assert _thinking_budget({}) == 0
     assert _thinking_budget({"thinking_budget": "lots"}) == 0
     assert _thinking_budget({"thinking_budget": -5}) == 0
+
+
+class PhraseTokenizer(ClosingTokenizer):
+    """Encodes the engine's closing line as two tokens: 'S' then the marker."""
+    def encode(self, text, return_tensors=None, add_special_tokens=True):
+        from gaia_engine.core import BUDGET_CLOSE_TEXT
+        if text == BUDGET_CLOSE_TEXT and not return_tensors:
+            return [SCRIPT.index("S"), CLOSE]
+        return super().encode(text, return_tensors, add_special_tokens)
+
+
+def test_budget_close_writes_the_closing_line_then_the_marker():
+    eng = _engine()
+    eng.tokenizer = PhraseTokenizer()
+    chunks = list(eng.generate_stream([{"role": "user", "content": "hi"}], max_tokens=200,
+                                      temperature=0, native_thinking=True, thinking_budget=3))
+    text = "".join(c["choices"][0].get("delta", {}).get("content", "") for c in chunks)
+    # "Sur", then the engine's line ("S") and the marker ("<"), then the model again.
+    assert text == "<think>\n" + "Sur" + "S" + "<" + SCRIPT[5:]
+
+
+def test_budget_close_ids_fall_back_to_the_marker():
+    from gaia_engine.core import _budget_close_ids
+    assert _budget_close_ids(ClosingTokenizer(), CLOSE) == [CLOSE]   # encode gave nothing
+    assert _budget_close_ids(PhraseTokenizer(), CLOSE) == [SCRIPT.index("S"), CLOSE]
+    assert _budget_close_ids(PhraseTokenizer(), -1) == []           # no marker in the vocab

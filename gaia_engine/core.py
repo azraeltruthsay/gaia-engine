@@ -1163,12 +1163,39 @@ def always_bos(tokenizer) -> bool:
         return False
 
 
-def _close_thought_at_budget(next_id, generated, budget, thinking, close_id):
-    """A thought that has used its budget is closed: the next token becomes
-    the thought's closing marker, so the rest of max_tokens is the answer's.
-    `thinking` is True while a native thought is open. Budget 0 = no cap."""
-    if budget and thinking and close_id is not None and close_id >= 0 and len(generated) >= budget:
-        return torch.full_like(next_id, close_id)
+# What the engine writes when a thought runs out of budget: a single </think>
+# wasn't enough (run 10, 2026-12-11: 12 of 30 answers carried on reasoning
+# after it and never wrote the patch), so the thought ends saying it's time
+# to answer.
+BUDGET_CLOSE_TEXT = "\n\nThat's my thinking time; I'll answer from what I have now.\n</think>\n\n"
+
+
+def _budget_close_ids(tokenizer, close_id) -> list:
+    """Token ids of BUDGET_CLOSE_TEXT, or just [close_id] when they can't be
+    had or don't contain the closing marker. [] when there is no marker."""
+    if close_id is None or close_id < 0:
+        return []
+    try:
+        ids = list(tokenizer.encode(BUDGET_CLOSE_TEXT, add_special_tokens=False))
+    except Exception:
+        ids = []
+    return ids if close_id in ids else [close_id]
+
+
+def _close_thought_at_budget(next_id, generated, budget, thinking, close_ids, state):
+    """A thought that has used its budget is closed: from that token on, the
+    engine writes `close_ids` (ending in the closing marker) in place of the
+    model's picks, so the rest of max_tokens is the answer's. `thinking` is
+    True while a native thought is open; `state` is per request. Budget 0 =
+    no cap."""
+    queue = state.get("queue")
+    if queue:
+        return torch.full_like(next_id, queue.pop(0))
+    if (budget and thinking and close_ids and not state.get("closed")
+            and len(generated) >= budget):
+        state["closed"] = True
+        state["queue"] = list(close_ids[1:])
+        return torch.full_like(next_id, close_ids[0])
     return next_id
 
 
@@ -2528,6 +2555,8 @@ class GAIAEngine:
             # on long prompts, looping think → </think> → <think> until
             # max_tokens without answering, and the last loop was voiced.
             _think_close_id = _think_close_token_id(self.tokenizer)
+            _budget_ids = _budget_close_ids(self.tokenizer, _think_close_id)
+            _budget_state: dict = {}
             _thought_closed = False
             _eos_only = {self.formatter.eos_token_id}  # always stop immediately
             _soft_stop = _stop_ids - _eos_only  # stop after min tokens (e.g. <turn|>)
@@ -2592,7 +2621,7 @@ class GAIAEngine:
                     next_id = logits.argmax(dim=-1, keepdim=True)
                 next_id = _close_thought_at_budget(next_id, generated, thinking_budget,
                                                    native_thinking and not _thought_closed,
-                                                   _think_close_id)
+                                                   _budget_ids, _budget_state)
 
                 token = next_id.item()
                 if token in _eos_only:
@@ -2809,6 +2838,8 @@ class GAIAEngine:
                 pass
             # One thought per turn in native mode (see generate)
             _think_close_id = _think_close_token_id(self.tokenizer)
+            _budget_ids = _budget_close_ids(self.tokenizer, _think_close_id)
+            _budget_state: dict = {}
             _thought_closed = False
 
             # Activation streaming setup
@@ -2874,7 +2905,7 @@ class GAIAEngine:
                     next_id = logits.argmax(dim=-1, keepdim=True)
                 next_id = _close_thought_at_budget(next_id, generated, thinking_budget,
                                                    native_thinking and not _thought_closed,
-                                                   _think_close_id)
+                                                   _budget_ids, _budget_state)
 
                 token = next_id.item()
                 if token in _eos_only:

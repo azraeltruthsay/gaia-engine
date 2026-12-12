@@ -221,3 +221,33 @@ def test_budget_close_ids_fall_back_to_the_marker():
     assert _budget_close_ids(ClosingTokenizer(), CLOSE) == [CLOSE]   # encode gave nothing
     assert _budget_close_ids(PhraseTokenizer(), CLOSE) == [SCRIPT.index("S"), CLOSE]
     assert _budget_close_ids(PhraseTokenizer(), -1) == []           # no marker in the vocab
+
+
+class OwnLineTokenizer(ClosingTokenizer):
+    """Encodes a request's own closing line as 'm' then the marker."""
+    def encode(self, text, return_tensors=None, add_special_tokens=True):
+        from gaia_engine.core import _budget_close_text
+        if text == _budget_close_text("Now the patch:") and not return_tensors:
+            return [SCRIPT.index("m"), CLOSE]
+        return super().encode(text, return_tensors, add_special_tokens)
+
+
+def test_a_request_can_give_its_own_closing_line():
+    eng = _engine()
+    eng.tokenizer = OwnLineTokenizer()
+    chunks = list(eng.generate_stream([{"role": "user", "content": "hi"}], max_tokens=200,
+                                      temperature=0, native_thinking=True, thinking_budget=3,
+                                      thinking_close_text="Now the patch:"))
+    text = "".join(c["choices"][0].get("delta", {}).get("content", "") for c in chunks)
+    assert text == "<think>\n" + "Sur" + "m" + "<" + SCRIPT[5:]
+
+
+def test_closing_line_read_from_the_request():
+    from gaia_engine.core import BUDGET_CLOSE_TEXT, _budget_close_text, _thinking_close_text
+    assert _thinking_close_text({"chat_template_kwargs": {"thinking_close_text": " Now the patch: "}}) \
+        == "Now the patch:"
+    assert _thinking_close_text({"thinking_close_text": "x</think>y"}) == "xy"
+    assert _thinking_close_text({"thinking_close_text": 5}) == ""
+    assert _thinking_close_text({}) == ""
+    assert len(_thinking_close_text({"thinking_close_text": "a" * 1000})) == 400
+    assert _budget_close_text("") == BUDGET_CLOSE_TEXT

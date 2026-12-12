@@ -1167,16 +1167,27 @@ def always_bos(tokenizer) -> bool:
 # wasn't enough (run 10, 2026-12-11: 12 of 30 answers carried on reasoning
 # after it and never wrote the patch), so the thought ends saying it's time
 # to answer.
-BUDGET_CLOSE_TEXT = "\n\nThat's my thinking time; I'll answer from what I have now.\n</think>\n\n"
+# A request can give its own line (thinking_close_text): the place to say
+# what the answer must look like, since a format rule at the end of a long
+# prompt fades over a long thought (run 10/11: 13 of 21 unapplied answers
+# were a plain code block in place of the patch asked for).
+BUDGET_CLOSE_LINE = "That's my thinking time; I'll answer from what I have now."
+BUDGET_CLOSE_TEXT = f"\n\n{BUDGET_CLOSE_LINE}\n</think>\n\n"
 
 
-def _budget_close_ids(tokenizer, close_id) -> list:
-    """Token ids of BUDGET_CLOSE_TEXT, or just [close_id] when they can't be
+def _budget_close_text(line: str = "") -> str:
+    """The text that closes a thought at its budget, with `line` (or the
+    default line) said before the closing marker."""
+    return f"\n\n{(line or BUDGET_CLOSE_LINE).strip()}\n</think>\n\n"
+
+
+def _budget_close_ids(tokenizer, close_id, line: str = "") -> list:
+    """Token ids of the closing text, or just [close_id] when they can't be
     had or don't contain the closing marker. [] when there is no marker."""
     if close_id is None or close_id < 0:
         return []
     try:
-        ids = list(tokenizer.encode(BUDGET_CLOSE_TEXT, add_special_tokens=False))
+        ids = list(tokenizer.encode(_budget_close_text(line), add_special_tokens=False))
     except Exception:
         ids = []
     return ids if close_id in ids else [close_id]
@@ -1207,6 +1218,18 @@ def _thinking_budget(body: dict) -> int:
         return max(0, int(raw or 0))
     except (TypeError, ValueError):
         return 0
+
+
+def _thinking_close_text(body: dict) -> str:
+    """A request's own closing line for a thought cut at its budget:
+    chat_template_kwargs thinking_close_text, else top-level; "" when absent.
+    Think markers are taken out (the engine writes the one that closes) and
+    it is kept short: a line, not a second prompt."""
+    raw = (body.get("chat_template_kwargs") or {}).get("thinking_close_text",
+                                                         body.get("thinking_close_text"))
+    if not isinstance(raw, str):
+        return ""
+    return raw.replace("</think>", "").replace("<think>", "").strip()[:400]
 
 
 class GAIAEngine:
@@ -2232,7 +2255,7 @@ class GAIAEngine:
                  stop=None, include_stop_str_in_output: bool = False,
                  native_thinking: bool = False,
                  session_id: str = "", turn_id: str = "",
-                 thinking_budget: int = 0) -> dict:
+                 thinking_budget: int = 0, thinking_close_text: str = "") -> dict:
         """Generate a chat completion with full introspection.
 
         Args:
@@ -2555,7 +2578,7 @@ class GAIAEngine:
             # on long prompts, looping think → </think> → <think> until
             # max_tokens without answering, and the last loop was voiced.
             _think_close_id = _think_close_token_id(self.tokenizer)
-            _budget_ids = _budget_close_ids(self.tokenizer, _think_close_id)
+            _budget_ids = _budget_close_ids(self.tokenizer, _think_close_id, thinking_close_text)
             _budget_state: dict = {}
             _thought_closed = False
             _eos_only = {self.formatter.eos_token_id}  # always stop immediately
@@ -2742,7 +2765,7 @@ class GAIAEngine:
                          session_id: str = "", stop=None,
                          include_stop_str_in_output: bool = False,
                          native_thinking: bool = False, turn_id: str = "",
-                         thinking_budget: int = 0):
+                         thinking_budget: int = 0, thinking_close_text: str = ""):
         """Generate a chat completion with per-token streaming.
 
         Yields dicts with delta content for each token, compatible with
@@ -2838,7 +2861,7 @@ class GAIAEngine:
                 pass
             # One thought per turn in native mode (see generate)
             _think_close_id = _think_close_token_id(self.tokenizer)
-            _budget_ids = _budget_close_ids(self.tokenizer, _think_close_id)
+            _budget_ids = _budget_close_ids(self.tokenizer, _think_close_id, thinking_close_text)
             _budget_state: dict = {}
             _thought_closed = False
 
@@ -3296,6 +3319,7 @@ class EngineHandler(BaseHTTPRequestHandler):
                         include_stop_str_in_output=bool(b.get("include_stop_str_in_output")),
                         native_thinking=bool((b.get("chat_template_kwargs") or {}).get("native_thinking")),
                         thinking_budget=_thinking_budget(b),
+                        thinking_close_text=_thinking_close_text(b),
                         session_id=b.get("session_id", ""), turn_id=b.get("turn_id", "")):
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                         self.wfile.flush()
@@ -3324,6 +3348,7 @@ class EngineHandler(BaseHTTPRequestHandler):
                         # to True on every request, so it can't mean "think"
                         native_thinking=bool(_template_kwargs.get("native_thinking")),
                         thinking_budget=_thinking_budget(b),
+                        thinking_close_text=_thinking_close_text(b),
                         session_id=b.get("session_id", ""), turn_id=b.get("turn_id", ""))
                     self._json(result)
             except GPUUnavailableError as e:

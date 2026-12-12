@@ -48,7 +48,10 @@ class Formatter:
     eos_token_id = EOS
     think_token = "<think>"
 
+    family = "qwen3"
+
     def format_conversation(self, msgs, enable_thinking=True, native_thinking=False):
+        self.native_thinking = native_thinking
         return "prompt"
 
 
@@ -116,3 +119,34 @@ def test_manager_cut_for_the_cpp_backend():
     assert _apply_stop(text, ["</tool_call>"], True) == 'Sure. <tool_call>{"tool": "web"}</tool_call>'
     assert _apply_stop(text, "</tool_call>", False) == 'Sure. <tool_call>{"tool": "web"}'
     assert _apply_stop(text, ["NOPE"], True) == text
+
+
+def _native_stream(family="qwen3"):
+    eng = _engine()
+    eng.formatter.family = family
+    chunks = list(eng.generate_stream([{"role": "user", "content": "hi"}], max_tokens=200,
+                                      temperature=0, native_thinking=True))
+    text = "".join(c["choices"][0].get("delta", {}).get("content", "") for c in chunks)
+    return eng, chunks, text
+
+
+def test_stream_native_thinking_opens_the_thought_in_the_prompt():
+    eng, chunks, text = _native_stream()
+    assert eng.formatter.native_thinking is True
+    # The opener the prompt wrote comes first, so the reader finds the thought.
+    assert chunks[0]["choices"][0]["delta"]["content"] == "<think>\n"
+    assert text == "<think>\n" + SCRIPT
+    assert chunks[-1]["choices"][0]["message"]["content"] == ("<think>\n" + SCRIPT).strip()
+
+
+def test_stream_without_native_thinking_sends_no_opener():
+    eng = _engine()
+    chunks = list(eng.generate_stream([{"role": "user", "content": "hi"}], max_tokens=200,
+                                      temperature=0))
+    assert eng.formatter.native_thinking is False
+    assert not chunks[0]["choices"][0]["delta"]["content"].startswith("<think>")
+
+
+def test_stream_native_thinking_on_gemma_has_its_own_channel():
+    _, _, text = _native_stream(family="gemma4")
+    assert text == SCRIPT

@@ -2759,9 +2759,15 @@ class GAIAEngine:
             if system:
                 all_msgs.append({"role": "system", "content": system})
             all_msgs.extend(conversation)
-            # No think prefill here: the stream carries raw text and its
-            # consumer finds the thought by its <think> marker.
-            prompt = self.formatter.format_conversation(all_msgs, enable_thinking=True)
+            # native_thinking opens the thought in the prompt, as generate()
+            # does (without it Prime often skipped thinking on the stream).
+            # The stream carries raw text and its consumer finds the thought
+            # by its <think> marker, so the opener the prompt wrote is sent
+            # as the first piece of text.
+            prompt = self.formatter.format_conversation(all_msgs, enable_thinking=True,
+                                                        native_thinking=native_thinking)
+            _opener = ("<think>\n" if native_thinking
+                       and getattr(self.formatter, "family", "") != "gemma4" else "")
 
             input_ids = self.tokenizer.encode(prompt, return_tensors="pt").to(self.model.device)
             _stop_ids = self.formatter.stop_token_ids
@@ -2818,6 +2824,9 @@ class GAIAEngine:
             generated = []
             gen_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
             prev_text = ""
+            if _opener:
+                yield {"id": gen_id,
+                       "choices": [{"delta": {"content": _opener}, "finish_reason": None}]}
 
             for step in range(max_tokens):
                 if (not native_thinking or _thought_closed) and 0 <= _think_token_id < logits.shape[-1]:
@@ -2909,7 +2918,7 @@ class GAIAEngine:
             yield {
                 "id": gen_id,
                 "choices": [{
-                    "message": {"role": "assistant", "content": prev_text.strip()},
+                    "message": {"role": "assistant", "content": (_opener + prev_text).strip()},
                     "finish_reason": "stop" if len(generated) < max_tokens else "length",
                 }],
             }

@@ -1210,6 +1210,44 @@ def _close_thought_at_budget(next_id, generated, budget, thinking, close_ids, st
     return next_id
 
 
+_REP_WINDOW = 256  # generated tokens the repetition penalty looks back over
+
+
+def _apply_repetition_penalty(logits, window: set, penalty: float):
+    """HF-style two-sided rescaling of the logits of recently generated
+    tokens (>1.0 discourages repeating them), before temperature/top_p."""
+    if penalty != 1.0 and window:
+        idx = torch.tensor(list(window), device=logits.device, dtype=torch.long)
+        rep = logits[0, idx]
+        logits[0, idx] = torch.where(rep > 0, rep / penalty, rep * penalty)
+    return logits
+
+
+def _slide_repetition_window(window: set, generated: list, token: int) -> None:
+    """Add the new token; drop the one leaving the window unless it recurs."""
+    window.add(token)
+    if len(generated) > _REP_WINDOW:
+        evicted = generated[-_REP_WINDOW - 1]
+        if evicted not in generated[-_REP_WINDOW:]:
+            window.discard(evicted)
+
+
+def _repetition_penalty(body: dict) -> float:
+    """A request's repetition penalty: repetition_penalty, else OpenAI's
+    frequency_penalty mapped onto it (>0 → >1), else 1.1."""
+    rep = body.get("repetition_penalty")
+    if rep is None:
+        freq = body.get("frequency_penalty", 0.0)
+        try:
+            rep = 1.0 + max(0.0, float(freq)) * 0.1 if freq else 1.1
+        except (TypeError, ValueError):
+            rep = 1.1
+    try:
+        return float(rep)
+    except (TypeError, ValueError):
+        return 1.1
+
+
 def _thinking_budget(body: dict) -> int:
     """A request's thinking budget in tokens: chat_template_kwargs
     thinking_budget, else top-level thinking_budget; 0 when absent or bad."""
@@ -2592,7 +2630,6 @@ class GAIAEngine:
             # what to do." loop body (~7 tokens × 30+ repetitions) while
             # keeping the cost negligible. We use a set for O(1) lookup
             # and update incrementally as we append.
-            _REP_WINDOW = 256
             _rep_window_set: set[int] = set()
             for step in range(max_tokens):
                 # Suppress <think> if the token exists in this model's vocab —
@@ -2606,15 +2643,7 @@ class GAIAEngine:
                 # works for both positive and negative logits. Applied
                 # before temperature/top_p so the penalty interacts with
                 # the actual sampling distribution.
-                if repetition_penalty != 1.0 and _rep_window_set:
-                    rep_idx = torch.tensor(list(_rep_window_set), device=logits.device, dtype=torch.long)
-                    rep_logits = logits[0, rep_idx]
-                    rep_logits = torch.where(
-                        rep_logits > 0,
-                        rep_logits / repetition_penalty,
-                        rep_logits * repetition_penalty,
-                    )
-                    logits[0, rep_idx] = rep_logits
+                logits = _apply_repetition_penalty(logits, _rep_window_set, repetition_penalty)
 
                 # Sample with single-pass softmax (avoid redundant computation)
                 if temperature > 0:
@@ -2659,12 +2688,7 @@ class GAIAEngine:
                     _stopped = True
                     break
                 # Slide the repetition-penalty window forward
-                _rep_window_set.add(token)
-                if len(generated) > _REP_WINDOW:
-                    _evicted = generated[-_REP_WINDOW - 1]
-                    # Only evict from set if no other recent occurrence
-                    if _evicted not in generated[-_REP_WINDOW:]:
-                        _rep_window_set.discard(_evicted)
+                _slide_repetition_window(_rep_window_set, generated, token)
 
                 # Forward single token — capture hidden states every Nth token
                 _need_hidden = capture and (step % _SAE_STREAM_EVERY_N == 0)
@@ -2765,7 +2789,8 @@ class GAIAEngine:
                          session_id: str = "", stop=None,
                          include_stop_str_in_output: bool = False,
                          native_thinking: bool = False, turn_id: str = "",
-                         thinking_budget: int = 0, thinking_close_text: str = ""):
+                         thinking_budget: int = 0, thinking_close_text: str = "",
+                         repetition_penalty: float = 1.1):
         """Generate a chat completion with per-token streaming.
 
         Yields dicts with delta content for each token, compatible with
@@ -2864,6 +2889,10 @@ class GAIAEngine:
             _budget_ids = _budget_close_ids(self.tokenizer, _think_close_id, thinking_close_text)
             _budget_state: dict = {}
             _thought_closed = False
+            # The same repetition penalty generate() has had since 0xw: the
+            # stream never had one, and a practice answer looped on one
+            # regex fragment ~100 times until the patch was cut (2026-12-13).
+            _rep_window_set: set[int] = set()
 
             # Activation streaming setup
             _capture = self.monitor.enabled
@@ -2909,6 +2938,7 @@ class GAIAEngine:
             for step in range(max_tokens):
                 if (not native_thinking or _thought_closed) and 0 <= _think_token_id < logits.shape[-1]:
                     logits[0, _think_token_id] = float("-inf")
+                logits = _apply_repetition_penalty(logits, _rep_window_set, repetition_penalty)
 
                 # Sample — single-pass softmax (no redundant computation)
                 if temperature > 0:
@@ -2938,6 +2968,7 @@ class GAIAEngine:
                 generated.append(token)
                 if token == _think_close_id:
                     _thought_closed = True
+                _slide_repetition_window(_rep_window_set, generated, token)
 
                 # Decode incrementally — get the new text added by this token
                 full_text = self.tokenizer.decode(generated, skip_special_tokens=True)
@@ -3320,6 +3351,7 @@ class EngineHandler(BaseHTTPRequestHandler):
                         native_thinking=bool((b.get("chat_template_kwargs") or {}).get("native_thinking")),
                         thinking_budget=_thinking_budget(b),
                         thinking_close_text=_thinking_close_text(b),
+                        repetition_penalty=_repetition_penalty(b),
                         session_id=b.get("session_id", ""), turn_id=b.get("turn_id", "")):
                         self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                         self.wfile.flush()
@@ -3332,10 +3364,7 @@ class EngineHandler(BaseHTTPRequestHandler):
                     # is multiplicative (>1 reduces repeat prob). They are
                     # not equivalent in math but practically substitute —
                     # we map frequency_penalty>0 to repetition_penalty>1.
-                    _rep_pen = b.get("repetition_penalty")
-                    if _rep_pen is None:
-                        _freq_pen = b.get("frequency_penalty", 0.0)
-                        _rep_pen = 1.0 + max(0.0, float(_freq_pen)) * 0.1 if _freq_pen else 1.1
+                    _rep_pen = _repetition_penalty(b)
                     result = _engine.generate(
                         b.get("messages", []), b.get("max_tokens", 512),
                         b.get("temperature", 0.7), b.get("top_p", 0.9),

@@ -3343,7 +3343,7 @@ class EngineHandler(BaseHTTPRequestHandler):
                     self.send_header("Connection", "close")
                     self.end_headers()
 
-                    for chunk in _engine.generate_stream(
+                    gen = _engine.generate_stream(
                         b.get("messages", []), b.get("max_tokens", 512),
                         b.get("temperature", 0.7), b.get("top_p", 0.9),
                         stop=b.get("stop"),
@@ -3352,11 +3352,15 @@ class EngineHandler(BaseHTTPRequestHandler):
                         thinking_budget=_thinking_budget(b),
                         thinking_close_text=_thinking_close_text(b),
                         repetition_penalty=_repetition_penalty(b),
-                        session_id=b.get("session_id", ""), turn_id=b.get("turn_id", "")):
-                        self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                        session_id=b.get("session_id", ""), turn_id=b.get("turn_id", ""))
+                    try:
+                        for chunk in gen:
+                            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+                            self.wfile.flush()
+                        self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
+                    finally:
+                        gen.close()  # the engine lock goes with it, now (flor)
                 else:
                     _template_kwargs = b.get("chat_template_kwargs", {})
                     # Accept OpenAI's frequency_penalty alias too. OpenAI's
@@ -3380,6 +3384,10 @@ class EngineHandler(BaseHTTPRequestHandler):
                         thinking_close_text=_thinking_close_text(b),
                         session_id=b.get("session_id", ""), turn_id=b.get("turn_id", ""))
                     self._json(result)
+            except (BrokenPipeError, ConnectionResetError):
+                # The caller hung up (or the manager gave up on it): generation
+                # stops here. Not an engine error (flor; ml4a for the manager).
+                logger.info("Caller hung up during %s; generation stopped", self.path)
             except GPUUnavailableError as e:
                 # Distinct from a normal generation error (500) so the
                 # engine-manager proxy / gaia-core / gaia-doctor can tell

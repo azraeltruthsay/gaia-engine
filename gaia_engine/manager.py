@@ -41,6 +41,12 @@ from urllib.error import URLError
 # sy0s: how long a direct /model/swap or /model/unload waits for in-flight
 # inference before killing the worker anyway.
 DRAIN_TIMEOUT_S = float(os.environ.get("GAIA_DRAIN_TIMEOUT_S", "30"))
+# flor: a stream with no token for this long has stalled (2026-12-13: a game
+# took the GPU's memory, WSL moved Prime's to system RAM, and one request sat
+# 18.5 min before its first token while every other caller queued behind it).
+# The first token gets longer: a long prompt on the CPU takes minutes to read.
+STREAM_FIRST_TOKEN_STALL_S = float(os.environ.get("GAIA_STREAM_FIRST_TOKEN_STALL_S", "300"))
+STREAM_TOKEN_STALL_S = float(os.environ.get("GAIA_STREAM_TOKEN_STALL_S", "120"))
 
 logger = logging.getLogger("GAIA.EngineManager")
 
@@ -194,6 +200,8 @@ class EngineManager:
         self._drain_event = threading.Event()
         self._drain_event.set()  # Not draining initially
         self._active_inference_count = 0
+        self._streams: dict = {}  # flor: live streams' progress, by id
+        self._stream_ids = 0
         self._worker_stdout_thread = None
         self._worker_stderr_thread = None
         # gaia_cpp in-process backend (set when backend='cpp')
@@ -675,6 +683,9 @@ class EngineManager:
             if self._draining:
                 return (503, {"Content-Type": "application/json"},
                         json.dumps({"error": "engine draining", "retry_after_ms": 500}).encode())
+            refusal = self.stall_refusal()
+            if refusal:
+                return (refusal[0], {"Content-Type": "application/json"}, json.dumps(refusal[1]).encode())
             acquired = self._inference_semaphore.acquire(timeout=120)
             if not acquired:
                 return (429, {"Content-Type": "application/json"},
@@ -792,6 +803,54 @@ class EngineManager:
                 data["status"] = "degraded"
         return data
 
+    def stream_begin(self) -> int:
+        """Track a stream's progress for stall_state(); returns its id."""
+        now = time.time()
+        with self._lock:
+            self._stream_ids += 1
+            self._streams[self._stream_ids] = {"since": now, "last": now, "chunks": 0, "warned": False}
+            return self._stream_ids
+
+    def stream_progress(self, sid: int) -> None:
+        s = self._streams.get(sid)
+        if s is not None:
+            s["last"] = time.time()
+            s["chunks"] += 1
+
+    def stream_end(self, sid: int) -> None:
+        with self._lock:
+            self._streams.pop(sid, None)
+
+    def stall_state(self, now: float = None):
+        """The live stream that has waited longest for its next token, or None:
+        how long it has run, how long since it sent anything, and whether that
+        counts as stalled (no first token in STREAM_FIRST_TOKEN_STALL_S, or no
+        next one in STREAM_TOKEN_STALL_S)."""
+        now = time.time() if now is None else now
+        with self._lock:
+            live = list(getattr(self, "_streams", {}).values())
+        if not live:
+            return None
+        s = max(live, key=lambda x: now - x["last"])
+        quiet = now - s["last"]
+        stalled = quiet > (STREAM_TOKEN_STALL_S if s["chunks"] else STREAM_FIRST_TOKEN_STALL_S)
+        if stalled and not s["warned"]:
+            s["warned"] = True
+            logger.warning("Inference stalled: no %s token for %.0fs (stream running %.0fs, %d chunks sent)",
+                           "next" if s["chunks"] else "first", quiet, now - s["since"], s["chunks"])
+        return {"for_s": round(now - s["since"], 1), "no_token_for_s": round(quiet, 1),
+                "chunks": s["chunks"], "stalled": stalled}
+
+    def stall_refusal(self):
+        """(status, body) to answer a new inference request with while a stream
+        has stalled, so callers fall back now instead of queueing (each waited
+        120 s for a 429 on 2026-12-13); None when nothing has stalled."""
+        st = self.stall_state()
+        if not st or not st["stalled"]:
+            return None
+        return 503, {"error": f"engine stalled: no token for {st['no_token_for_s']:.0f}s",
+                     "error_code": "GAIA-ENGINE-STALLED", "retry_after_ms": 5000}
+
     def _build_health_response(self) -> dict:
         """Build health response based on worker state.
 
@@ -836,6 +895,9 @@ class EngineManager:
             h["device"] = self.device or h.get("device", "cpu")
             h["draining"] = self._draining
             h["active_inference"] = self._active_inference_count
+            stall = self.stall_state()
+            if stall:
+                h["stream"] = stall
             return h
 
         with self._lock:
@@ -876,6 +938,7 @@ class EngineManager:
                     "draining": self._draining,
                     "active_inference": self._active_inference_count,
                     "health_source": "manager",
+                    **({"stream": stall} if (stall := self.stall_state()) else {}),
                 }
 
             # Forward to worker for detailed health. Inject canonical fields on
@@ -1475,6 +1538,11 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             self._json({"error": "engine draining", "retry_after_ms": 500}, 503)
             return
 
+        refusal = self.manager.stall_refusal()
+        if refusal:
+            self._json(refusal[1], refusal[0])
+            return
+
         # Acquire inference semaphore
         acquired = self.manager._inference_semaphore.acquire(timeout=120)
         if not acquired:
@@ -1483,6 +1551,7 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
         with self.manager._lock:
             self.manager._active_inference_count += 1
 
+        sid, conn = self.manager.stream_begin(), None
         try:
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
             # The route the client asked for (chat or raw completions).
@@ -1501,10 +1570,9 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
                 line = resp.readline()
                 if not line:
                     break
+                self.manager.stream_progress(sid)
                 self.wfile.write(line)
                 self.wfile.flush()
-
-            conn.close()
         except Exception as e:
             logger.warning("Stream proxy error: %s", e)
             try:
@@ -1513,6 +1581,11 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         finally:
+            # Close the worker's side now, so a worker still generating for a
+            # caller that's gone fails its next write and stops.
+            if conn is not None:
+                conn.close()
+            self.manager.stream_end(sid)
             self.manager._inference_semaphore.release()
             with self.manager._lock:
                 self.manager._active_inference_count -= 1
@@ -1531,6 +1604,11 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             self._json({"error": "engine draining", "retry_after_ms": 500}, 503)
             return
 
+        refusal = self.manager.stall_refusal()
+        if refusal:
+            self._json(refusal[1], refusal[0])
+            return
+
         acquired = self.manager._inference_semaphore.acquire(timeout=120)
         if not acquired:
             self._json({"error": "inference queue full"}, 429)
@@ -1538,6 +1616,7 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
         with self.manager._lock:
             self.manager._active_inference_count += 1
 
+        sid = self.manager.stream_begin()
         try:
             req_data = json.loads(body) if body else {}
             messages = req_data.get("messages", [])
@@ -1552,6 +1631,7 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
             def write_fn(data: bytes) -> None:
+                self.manager.stream_progress(sid)
                 self.wfile.write(data)
                 self.wfile.flush()
 
@@ -1583,6 +1663,7 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             except Exception:
                 pass
         finally:
+            self.manager.stream_end(sid)
             self.manager._inference_semaphore.release()
             with self.manager._lock:
                 self.manager._active_inference_count -= 1

@@ -999,6 +999,31 @@ class EngineManager:
             "active_inference": self._active_inference_count,
         }
 
+    def _worker_json(self, path: str):
+        """The worker's JSON answer to GET `path`, or None. While inference is
+        in flight the worker's single-threaded server can't answer, so the
+        last answer it gave is returned instead (marked source "manager"),
+        or None when there is none yet. Without this the orchestrator's /status
+        poll, every ~2 s, queued behind each generation: a connect timeout,
+        a 10 s health wait and a retry per poll (2026-12-15: ~330 "Proxy
+        failed" an hour during a practice run; /health had this skip already)."""
+        cache = self.__dict__.setdefault("_worker_view_cache", {})
+        busy = getattr(self, "_active_inference_count", 0)
+        if busy > 0:
+            last = cache.get(path)
+            return dict(last, source="manager", active_inference=busy) if last is not None else None
+        status, _, body = self.proxy_to_worker("GET", path, {})
+        if status != 200:
+            return None
+        try:
+            data = json.loads(body)
+        except Exception:
+            return None
+        if isinstance(data, dict):
+            cache[path] = dict(data)
+            return data
+        return None
+
     def status_response(self) -> dict:
         """Build status response.
 
@@ -1032,10 +1057,9 @@ class EngineManager:
         if worker_alive and worker_port:
             # GAIA Engine Python worker implements /status; llama-server does
             # not. Try the forward, fall back to synthesized.
-            status, _, body = self.proxy_to_worker("GET", "/status", {})
-            if status == 200:
+            data = self._worker_json("/status")
+            if data is not None:
                 try:
-                    data = json.loads(body)
                     data["managed"] = True
                     data.setdefault("model_loaded", True)
                     data.setdefault("mode", "active")
@@ -1083,10 +1107,9 @@ class EngineManager:
             }
 
         if worker_alive and worker_port:
-            status, _, body = self.proxy_to_worker("GET", "/model/info", {})
-            if status == 200:
+            data = self._worker_json("/model/info")
+            if data is not None:
                 try:
-                    data = json.loads(body)
                     data.setdefault("model_loaded", True)
                     data.setdefault("model_path", model_path or "")
                     data.setdefault("device", device or "unknown")
@@ -1377,6 +1400,7 @@ class EngineManager:
         self.device = None
         self.backend = None
         self._cpp_backend = None
+        self.__dict__.pop("_worker_view_cache", None)   # a new worker answers for itself
 
     @staticmethod
     def _stream_output(pipe, label):

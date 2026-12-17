@@ -1366,6 +1366,18 @@ class EngineManager:
                     return (500, ct, json.dumps({"ok": False, "error": f"failed to load {gguf}"}).encode())
             return (200, ct, json.dumps({"ok": True, "active": name, "loaded": [name]}).encode())
 
+        if path == "/adapter/status" and method in ("GET", "POST"):
+            # As the torch worker's: the active adapter by name (995m.2).
+            # Practice checks it after every answer; on gaia_cpp it was a 404.
+            active = cpp._lora_path or None
+            name = next((n for n, d in self._adapter_paths.items()
+                         if active and self._cpp_adapter_file(d) == active), None)
+            return (200, ct, json.dumps({
+                "active": name or (os.path.basename(os.path.dirname(active)) if active else None),
+                "loaded": [name] if name else [],
+                "base_model": getattr(cpp, "model_path", ""),
+            }).encode())
+
         if path == "/adapter/list" and (method == "GET" or method == "POST"):
             h = cpp.health()
             return (200, ct, json.dumps({

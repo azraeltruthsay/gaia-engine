@@ -106,3 +106,15 @@ def test_manager_health_identifies_the_gaia_engine_on_cpp(tmp_path):
     cpp.health = lambda: {"has_gpu": False}
     m._cpp_backend = cpp
     assert m._build_health_response()["engine"].startswith("gaia")
+
+
+def test_status_names_the_active_adapter(tmp_path):
+    """995m.2: practice checks /adapter/status after each answer; gaia_cpp lacked it."""
+    m, adir = _mgr(tmp_path)
+    m._remember_adapter(json.dumps({"name": "core_thinking_v1", "path": adir}).encode())
+    cpp = FakeCpp()
+    status, out = _post(m, cpp, "/adapter/status", {})
+    assert status == 200 and out["active"] is None
+    _post(m, cpp, "/adapter/set", {"name": "core_thinking_v1"})
+    status, out = m._proxy_cpp("GET", "/adapter/status", b"", cpp)[0], json.loads(m._proxy_cpp("GET", "/adapter/status", b"", cpp)[2])
+    assert status == 200 and out["active"] == "core_thinking_v1"

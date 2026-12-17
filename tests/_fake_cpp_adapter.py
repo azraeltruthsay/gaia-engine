@@ -28,7 +28,7 @@ class FakeAdapter:
         return {"text": messages[-1]["content"], "continuity": getattr(self._ctx, "continuity", False)}
 
     def stream_to_writer(self, messages, max_tokens=3, temperature=0.7, top_p=0.9,
-                         session_id="", write_fn=None, repetition_penalty=1.0):
+                         session_id="", write_fn=None, repetition_penalty=1.0, **kw):
         for i in range(max_tokens):
             write_fn(f"data: {i} {getattr(self._ctx, 'continuity', False)}\n\n".encode())
         write_fn(b"data: [DONE]\n\n")

@@ -1221,22 +1221,12 @@ def always_bos(tokenizer) -> bool:
         return False
 
 
-# What the engine writes when a thought runs out of budget: a single </think>
-# wasn't enough (run 10, 2026-12-11: 12 of 30 answers carried on reasoning
-# after it and never wrote the patch), so the thought ends saying it's time
-# to answer.
-# A request can give its own line (thinking_close_text): the place to say
-# what the answer must look like, since a format rule at the end of a long
-# prompt fades over a long thought (run 10/11: 13 of 21 unapplied answers
-# were a plain code block in place of the patch asked for).
-BUDGET_CLOSE_LINE = "That's my thinking time; I'll answer from what I have now."
-BUDGET_CLOSE_TEXT = f"\n\n{BUDGET_CLOSE_LINE}\n</think>\n\n"
-
-
-def _budget_close_text(line: str = "") -> str:
-    """The text that closes a thought at its budget, with `line` (or the
-    default line) said before the closing marker."""
-    return f"\n\n{(line or BUDGET_CLOSE_LINE).strip()}\n</think>\n\n"
+from gaia_engine.thinking import (  # noqa: E402  (shared with the gaia_cpp path)
+    BUDGET_CLOSE_LINE, BUDGET_CLOSE_TEXT,
+    budget_close_text as _budget_close_text,
+    thinking_budget as _thinking_budget,
+    thinking_close_text as _thinking_close_text,
+)
 
 
 def _budget_close_ids(tokenizer, close_id, line: str = "") -> list:
@@ -1304,28 +1294,6 @@ def _repetition_penalty(body: dict) -> float:
         return float(rep)
     except (TypeError, ValueError):
         return 1.1
-
-
-def _thinking_budget(body: dict) -> int:
-    """A request's thinking budget in tokens: chat_template_kwargs
-    thinking_budget, else top-level thinking_budget; 0 when absent or bad."""
-    raw = (body.get("chat_template_kwargs") or {}).get("thinking_budget", body.get("thinking_budget"))
-    try:
-        return max(0, int(raw or 0))
-    except (TypeError, ValueError):
-        return 0
-
-
-def _thinking_close_text(body: dict) -> str:
-    """A request's own closing line for a thought cut at its budget:
-    chat_template_kwargs thinking_close_text, else top-level; "" when absent.
-    Think markers are taken out (the engine writes the one that closes) and
-    it is kept short: a line, not a second prompt."""
-    raw = (body.get("chat_template_kwargs") or {}).get("thinking_close_text",
-                                                         body.get("thinking_close_text"))
-    if not isinstance(raw, str):
-        return ""
-    return raw.replace("</think>", "").replace("<think>", "").strip()[:400]
 
 
 class GAIAEngine:

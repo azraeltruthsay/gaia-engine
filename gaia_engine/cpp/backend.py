@@ -457,6 +457,43 @@ class GaiaCppBackendAdapter:
                 raise
             return fn(*args)
 
+    # ── A thought with a budget (995m.2) ──────────────────────────────────────
+
+    def _generate_budgeted(self, prompt: str, token_callback, max_tokens: int, temperature: float,
+                           top_p: float, repetition_penalty: float, budget: int, close_line: str = ""):
+        """Generate with the thought capped at `budget` tokens, as the torch
+        path does: the thought runs up to the budget; if it is still open, the
+        engine writes the closing line and </think>, and the reply continues
+        from there with the rest of max_tokens. The continuation re-reads only
+        what it adds: the prompt and the thought are reused from the KV cache
+        (d12t). Text is gathered from the stream (reading .text breaks on a
+        reply cut inside a multi-byte character: 4xn2).
+
+        Returns (text, prompt_tokens, completion_tokens, last result)."""
+        from gaia_engine.thinking import budget_close_text
+        pieces: list = []
+
+        def gather(delta: str) -> None:
+            pieces.append(delta)
+            if token_callback is not None:
+                token_callback(delta)
+
+        first = self._call(self._backend.generate_stream, repetition_penalty, prompt, gather,
+                           min(budget, max_tokens), temperature, top_p, 0, bool(self.capture_layers))
+        self._log_reuse(first)
+        used = first.completion_tokens
+        thought = "".join(pieces)
+        left = max_tokens - used
+        if used < min(budget, max_tokens) or left <= 0:
+            return thought, first.prompt_tokens, used, first    # it finished, or no room left
+        closing = "" if "</think>" in thought else budget_close_text(close_line)
+        if closing:
+            gather(closing)
+        second = self._call(self._backend.generate_stream, repetition_penalty, prompt + thought + closing,
+                            gather, left, temperature, top_p, 0, bool(self.capture_layers))
+        self._log_reuse(second)
+        return "".join(pieces), first.prompt_tokens, used + second.completion_tokens, second
+
     # ── Streaming generation ──────────────────────────────────────────────────
 
     def stream_to_writer(
@@ -468,6 +505,10 @@ class GaiaCppBackendAdapter:
         session_id: str = "",
         write_fn=None,
         repetition_penalty: float = 1.0,
+        enable_thinking: bool = True,
+        native_thinking: bool = False,
+        thinking_budget: int = 0,
+        thinking_close_text: str = "",
     ) -> None:
         """
         Stream SSE directly to write_fn.  No daemon thread, no generator.
@@ -479,7 +520,8 @@ class GaiaCppBackendAdapter:
         Writes activation JSONL after generation completes.
         """
         media: list = []
-        prompt = self._build_prompt(messages, media=media)
+        prompt = self._build_prompt(messages, enable_thinking=enable_thinking, media=media,
+                                    native_thinking=native_thinking)
         gen_id = f"chatcmpl-{uuid.uuid4().hex[:8]}"
 
         def token_callback(delta: str) -> None:
@@ -492,17 +534,24 @@ class GaiaCppBackendAdapter:
             }
             write_fn(f"data: {json.dumps(chunk)}\n\n".encode())
 
+        text = None
         with self._request_lock:
             if media:
                 result = self._call(self._backend.generate_media, repetition_penalty,
                                     prompt, media, token_callback, max_tokens, temperature, top_p, 0,
                                     bool(self.capture_layers))
+            elif thinking_budget > 0 and enable_thinking:
+                text, p_tok, c_tok, result = self._generate_budgeted(
+                    prompt, token_callback, max_tokens, temperature, top_p, repetition_penalty,
+                    thinking_budget, thinking_close_text)
             else:
                 result = self._call(self._backend.generate_stream, repetition_penalty,
                                     prompt, token_callback, max_tokens, temperature, top_p,
                                     0,  # top_k
                                     bool(self.capture_layers))
-        self._log_reuse(result)
+        if text is None:
+            self._log_reuse(result)
+            text, p_tok, c_tok = result.text, result.prompt_tokens, result.completion_tokens
 
         # Write activation log from final result (hidden states of last token)
         if result.hidden_states:
@@ -516,7 +565,9 @@ class GaiaCppBackendAdapter:
             )
 
         # Strip <think> blocks from final output
-        final_text = re.sub(r"<think>.*?</think>\s*", "", result.text.strip(), flags=re.DOTALL)
+        final_text = re.sub(r"<think>.*?</think>\s*", "", text.strip(), flags=re.DOTALL)
+        if native_thinking and "</think>" in final_text:   # the opening <think> was the prompt's
+            final_text = final_text.split("</think>", 1)[1]
 
         # Final SSE chunk with full message + usage
         if write_fn is not None:
@@ -529,8 +580,8 @@ class GaiaCppBackendAdapter:
                     "message":       {"role": "assistant", "content": final_text},
                 }],
                 "usage": {
-                    "prompt_tokens":     result.prompt_tokens,
-                    "completion_tokens": result.completion_tokens,
+                    "prompt_tokens":     p_tok,
+                    "completion_tokens": c_tok,
                 },
             }
             write_fn(f"data: {json.dumps(final)}\n\n".encode())
@@ -564,24 +615,37 @@ class GaiaCppBackendAdapter:
         enable_thinking: bool = True,
         repetition_penalty: float = 1.0,
         session_id: str = "",
+        native_thinking: bool = False,
+        thinking_budget: int = 0,
+        thinking_close_text: str = "",
     ) -> dict:
         """Non-streaming generation, returns OpenAI-compatible JSON dict.
         Writes the activation JSONL like stream_to_writer: most of a turn is
         asked for this way, and since Core moved to gaia_cpp (2026-11-10)
         none of it reached the activation stream (the brain map went dark)."""
         media: list = []
-        prompt = self._build_prompt(messages, enable_thinking=enable_thinking, media=media)
+        prompt = self._build_prompt(messages, enable_thinking=enable_thinking, media=media,
+                                    native_thinking=native_thinking)
 
+        text = None
         with self._request_lock:
             if media:
                 result = self._call(self._backend.generate_media, repetition_penalty,
                                     prompt, media, None, max_tokens, temperature, top_p, 0,
                                     bool(self.capture_layers))
+            elif thinking_budget > 0 and enable_thinking:
+                text, p_tok, c_tok, result = self._generate_budgeted(
+                    prompt, None, max_tokens, temperature, top_p, repetition_penalty,
+                    thinking_budget, thinking_close_text)
             else:
                 result = self._call(self._backend.generate, repetition_penalty,
                                     prompt, max_tokens, temperature, top_p, 0,
                                     bool(self.capture_layers))
-        self._log_reuse(result)
+        if text is None:
+            self._log_reuse(result)
+            text, p_tok, c_tok = result.text, result.prompt_tokens, result.completion_tokens
+        if native_thinking and enable_thinking and "<think>" not in text[:20]:
+            text = "<think>\n" + text    # the prompt opened it: give the split its marker
 
         if result.hidden_states:
             try:
@@ -597,7 +661,7 @@ class GaiaCppBackendAdapter:
 
         # The native thought (Gemma 4 channel or Qwen3 <think>, closed or cut
         # off) travels as reasoning_content; it used to be stripped and lost.
-        thought, text = _split_thought_text(result.text.strip())
+        thought, text = _split_thought_text(text.strip())
         text = text.strip()
 
         return {
@@ -610,8 +674,8 @@ class GaiaCppBackendAdapter:
                 "finish_reason": "stop",
             }],
             "usage": {
-                "prompt_tokens":     result.prompt_tokens,
-                "completion_tokens": result.completion_tokens,
+                "prompt_tokens":     p_tok,
+                "completion_tokens": c_tok,
                 **({"cached_prefix_tokens": result.reused_tokens} if self._kv_control else {}),
             },
         }
@@ -795,10 +859,11 @@ class GaiaCppBackendAdapter:
         return "".join(out)
 
     def _build_prompt(self, messages: list, enable_thinking: bool = True,
-                      media: Optional[list] = None) -> str:
+                      media: Optional[list] = None, native_thinking: bool = False) -> str:
         """Render the prompt and remember it, when it is text only, as the
         context the clutch exports (gqqd)."""
-        prompt = self._render_prompt(messages, enable_thinking=enable_thinking, media=media)
+        prompt = self._render_prompt(messages, enable_thinking=enable_thinking, media=media,
+                                     **({"native_thinking": True} if native_thinking else {}))
         if not media:
             self._last_prompt = prompt
             if getattr(getattr(self, "_ctx_local", None), "continuity", False):
@@ -821,7 +886,7 @@ class GaiaCppBackendAdapter:
         return getattr(self, "_last_prompt", "") or "", "gaia_cpp:last_prompt"
 
     def _render_prompt(self, messages: list, enable_thinking: bool = True,
-                       media: Optional[list] = None) -> str:
+                       media: Optional[list] = None, native_thinking: bool = False) -> str:
         """Build formatted prompt for the model family.
 
         Currently supports ChatML (Qwen) and Gemma 4 turn format.
@@ -858,7 +923,12 @@ class GaiaCppBackendAdapter:
             role = msg.get("role", "user")
             content = msg.get("content", "")
             parts.append(f"<|im_start|>{role}\n{content}<|im_end|>")
-        if enable_thinking or not self._template_thinks():
+        if enable_thinking and native_thinking:
+            # As the torch path's ChatFormatter: the engine opens the thought
+            # (prime_thinking_v1+ learned to write <think> itself, and when
+            # sampling skipped that token it never thought).
+            parts.append("<|im_start|>assistant\n<think>\n")
+        elif enable_thinking or not self._template_thinks():
             parts.append("<|im_start|>assistant\n")
         else:
             parts.append("<|im_start|>assistant\n<think>\n\n</think>\n\n")

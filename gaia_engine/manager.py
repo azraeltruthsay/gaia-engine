@@ -1229,11 +1229,15 @@ class EngineManager:
                 if hasattr(cpp, "continuity_request"):
                     cpp.continuity_request(bool(req_data.get("continuity")))
                 try:
+                    from gaia_engine.thinking import native_thinking, thinking_budget, thinking_close_text
                     result = cpp.generate_json(
                         messages, max_tokens, temperature, top_p,
                         enable_thinking=enable_thinking,
                         repetition_penalty=_repetition_penalty(req_data),
                         session_id=req_data.get("session_id", ""),
+                        native_thinking=native_thinking(req_data),
+                        thinking_budget=thinking_budget(req_data),
+                        thinking_close_text=thinking_close_text(req_data),
                     )
                 finally:
                     if hasattr(cpp, "continuity_request"):
@@ -1677,10 +1681,15 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
                 if hasattr(cpp, "continuity_request"):   # gqqd
                     cpp.continuity_request(bool(req_data.get("continuity")))
                 try:
+                    from gaia_engine.thinking import native_thinking, thinking_budget, thinking_close_text
                     cpp.stream_to_writer(
                         messages, max_tokens, temperature, top_p, session_id,
                         write_fn=write_fn,
                         repetition_penalty=_repetition_penalty(req_data),
+                        enable_thinking=(req_data.get("chat_template_kwargs") or {}).get("enable_thinking", True),
+                        native_thinking=native_thinking(req_data),
+                        thinking_budget=thinking_budget(req_data),
+                        thinking_close_text=thinking_close_text(req_data),
                     )
                 finally:
                     if hasattr(cpp, "continuity_request"):

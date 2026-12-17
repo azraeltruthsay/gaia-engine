@@ -59,3 +59,13 @@ def test_a_reused_decoder_takes_the_new_limit(engine):
     engine._graph_decoder_for(3000, start_len=3000)
     gd = engine._graph_decoder_for(12000, start_len=3000)
     assert gd.max_len == 4096 and gd.limit == 16384
+
+
+def test_a_request_that_can_grow_starts_small_after_a_long_one(engine):
+    """dpsl: a buffer grown to 16K by one reply was reused at 16K by the
+    next (14 t/s against 32 at 4K)."""
+    engine._graph_decoder_for(3000 + 9216, start_len=16000)
+    assert engine._graph_decoder.max_len == 16384
+    gd = engine._graph_decoder_for(3000 + 9216, start_len=3000)
+    assert gd.max_len == 4096 and gd.limit == 16384
+    assert engine._graph_decoder_for(3000 + 9216, start_len=3000) is gd

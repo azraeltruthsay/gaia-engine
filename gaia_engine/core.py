@@ -1900,6 +1900,16 @@ class GAIAEngine:
         gd = getattr(self, "_graph_decoder", None)
         if gd is not None and key in gd.failed:
             return None
+        # dpsl: a request that can grow starts small every time: a buffer one
+        # long reply grew to 16K was reused at 16K by the next, which ran at
+        # 14 t/s (32 at 4K); growing back costs ~0.25 s a doubling.
+        if (gd is not None and start_len and gd.max_len > _pow2_at_least(start)
+                and _growth_fits(self.model, gd, needed_len)):
+            logger.info("CUDA-graph decoder: back to %d tokens from %d for a request that can grow",
+                        _pow2_at_least(start), gd.max_len)
+            self._graph_small_streak = 0
+            self._drop_graph_decoder()
+            gd = None
         if gd is not None and gd.model is self.model and gd.max_len >= start and _growth_fits(self.model, gd, needed_len):
             # xani: each decode step costs in proportion to the static KV, and
             # it only grew: one 9K prompt left Prime at 14 t/s (47 at 2048)

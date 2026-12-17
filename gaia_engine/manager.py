@@ -1024,6 +1024,13 @@ class EngineManager:
             return data
         return None
 
+    def speed_response(self) -> dict:
+        """Recent generations' decode speeds (y9t1), from the worker or, while
+        it generates, the last answer it gave: a watcher's poll must not queue
+        behind a generation."""
+        data = self._worker_json("/stats/speed") if getattr(self, "worker_port", None) else None
+        return data if data is not None else {"recent": [], "source": "manager"}
+
     def status_response(self) -> dict:
         """Build status response.
 
@@ -1455,6 +1462,8 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             self._json(self.manager.status_response())
         elif self.path == "/model/info":
             self._json(self.manager.model_info_response())
+        elif self.path == "/stats/speed":
+            self._json(self.manager.speed_response())
         else:
             # Proxy all other GETs to worker
             headers = {k: v for k, v in self.headers.items()}

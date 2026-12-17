@@ -17,6 +17,7 @@ Performance stack:
 - Optional: speculative decoding across tiers
 """
 
+import collections
 import copy
 import gc
 import hashlib
@@ -922,6 +923,7 @@ GRAPH_DECODE_ENABLED = os.environ.get("GAIA_CUDA_GRAPHS", "1").lower() not in ("
 _GRAPH_VERIFIED_MODEL_TYPES = {"gemma4", "gemma4_text", "qwen3_vl", "qwen3_vl_text"}
 _GRAPH_MIN_LEN = 2048       # static buffers come in powers of two from here
 _GRAPH_START_AHEAD = 1024   # room past the prompt a buffer starts with (7iwd)
+SPEED_KEEP = 64             # recent generations whose speed is kept (y9t1)
 
 
 def _growth_fits(model, gd, needed_len: int) -> bool:
@@ -1346,6 +1348,7 @@ class GAIAEngine:
         self._lock = threading.Lock()
         self._request_count = 0
         self._total_tokens = 0
+        self._speeds: "collections.deque" = collections.deque(maxlen=SPEED_KEEP)
         self._started_at = time.time()
 
         logger.info("GAIA Engine initializing: %s on %s", model_path, device)
@@ -2701,6 +2704,7 @@ class GAIAEngine:
             # keeping the cost negligible. We use a set for O(1) lookup
             # and update incrementally as we append.
             _rep_window_set: set[int] = set()
+            _decode_t0 = time.time()
             for step in range(max_tokens):
                 # Suppress <think> if the token exists in this model's vocab —
                 # unless the caller asked for the model's native thinking
@@ -2835,6 +2839,7 @@ class GAIAEngine:
 
             self._request_count += 1
             self._total_tokens += len(generated)
+            self._note_speed(len(generated), time.time() - _decode_t0, total_input, _gd, "generate")
 
             return {
                 "id": f"chatcmpl-{uuid.uuid4().hex[:8]}",
@@ -3006,6 +3011,7 @@ class GAIAEngine:
                 yield {"id": gen_id,
                        "choices": [{"delta": {"content": _opener}, "finish_reason": None}]}
 
+            _decode_t0 = time.time()
             for step in range(max_tokens):
                 if (not native_thinking or _thought_closed) and 0 <= _think_token_id < logits.shape[-1]:
                     logits[0, _think_token_id] = float("-inf")
@@ -3096,6 +3102,7 @@ class GAIAEngine:
 
             self._request_count += 1
             self._total_tokens += len(generated)
+            self._note_speed(len(generated), time.time() - _decode_t0, input_ids.shape[1], _gd, "stream")
 
             # Final chunk with finish_reason
             yield {
@@ -3207,6 +3214,24 @@ class GAIAEngine:
                 "vram_mb_freed": vram_before - vram_after,
             }
 
+    def _note_speed(self, tokens: int, decode_s: float, prompt_tokens: int, gd, path: str) -> None:
+        """Keep each generation's decode speed (y9t1): a decode path that
+        silently slowed 3x (7iwd) went unnoticed for weeks. Decode only, from
+        the first generated token; prompt time isn't in it."""
+        if tokens <= 0 or decode_s <= 0:
+            return
+        speeds = getattr(self, "_speeds", None)
+        if speeds is None:
+            speeds = self._speeds = collections.deque(maxlen=SPEED_KEEP)
+        speeds.append({"ts": round(time.time(), 1), "tokens": int(tokens), "seconds": round(decode_s, 2),
+                       "tok_s": round(tokens / decode_s, 1), "prompt_tokens": int(prompt_tokens or 0),
+                       "device": self.device, "adapter": getattr(self, "_active_adapter", None),
+                       "static_kv": getattr(gd, "max_len", None), "path": path})
+
+    def speed(self) -> dict:
+        """The recent generations' speeds, newest last."""
+        return {"device": self.device, "recent": list(getattr(self, "_speeds", []) or [])}
+
     def status(self) -> dict:
         mem = torch.cuda.memory_allocated() // (1024**2) if self.device == "cuda" else 0
         result = {
@@ -3296,6 +3321,8 @@ class EngineHandler(BaseHTTPRequestHandler):
             self._json({"object": "list", "data": [{"id": _engine.model_path, "object": "model", "owned_by": "gaia"}]})
         elif self.path == "/status":
             self._json(_engine.status())
+        elif self.path == "/stats/speed":
+            self._json(_engine.speed())
         elif self.path == "/polygraph/activations":
             self._json({"activations": _engine.monitor._last_snapshot, "timestamp": _engine.monitor._last_timestamp})
         elif self.path == "/thought/list":

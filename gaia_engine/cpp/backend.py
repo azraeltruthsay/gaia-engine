@@ -567,7 +567,7 @@ class GaiaCppBackendAdapter:
         # Strip <think> blocks from final output
         final_text = re.sub(r"<think>.*?</think>\s*", "", text.strip(), flags=re.DOTALL)
         if native_thinking and "</think>" in final_text:   # the opening <think> was the prompt's
-            final_text = final_text.split("</think>", 1)[1]
+            final_text = final_text.split("</think>", 1)[1].lstrip()
 
         # Final SSE chunk with full message + usage
         if write_fn is not None:

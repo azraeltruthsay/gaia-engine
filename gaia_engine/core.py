@@ -921,6 +921,28 @@ GRAPH_DECODE_ENABLED = os.environ.get("GAIA_CUDA_GRAPHS", "1").lower() not in ("
 # dynamic-cache loop until checked.
 _GRAPH_VERIFIED_MODEL_TYPES = {"gemma4", "gemma4_text", "qwen3_vl", "qwen3_vl_text"}
 _GRAPH_MIN_LEN = 2048       # static buffers come in powers of two from here
+_GRAPH_START_AHEAD = 1024   # room past the prompt a buffer starts with (7iwd)
+
+
+def _growth_fits(model, gd, needed_len: int) -> bool:
+    """Whether a reused decoder can grow to needed_len: the doubling steps
+    hold the last buffer and the next at once."""
+    limit = _pow2_at_least(needed_len)
+    if gd.max_len >= limit:
+        return True
+    try:
+        per_token = _static_kv_bytes_per_token(model.config.get_text_config()) / 2 ** 20
+        free_mb = torch.cuda.mem_get_info()[0] / 2 ** 20
+    except (RuntimeError, AttributeError):   # no CUDA, or a config without sizes
+        return False
+    return free_mb >= per_token * (limit + limit // 2 - gd.max_len) + _GRAPH_VRAM_MARGIN_MB
+
+
+def _pow2_at_least(n: int) -> int:
+    length = _GRAPH_MIN_LEN
+    while length < n:
+        length *= 2
+    return length
 # xani: shrink after this many requests in a row needing <= 1/ratio of it.
 _GRAPH_SHRINK_AFTER = 3
 _GRAPH_SHRINK_RATIO = 4
@@ -978,30 +1000,64 @@ class _GraphDecoder:
     never wrong.
     """
 
-    def __init__(self, model, max_len: int, device):
-        from transformers import StaticCache
-        from transformers.cache_utils import StaticLayer
-        self.model, self.max_len, self.device = model, max_len, device
-        self.kv = StaticCache(config=model.config, max_cache_len=max_len)
-        for i, layer in enumerate(self.kv.layers):
-            if getattr(layer, "is_sliding", False):
-                self.kv.layers[i] = StaticLayer(max_cache_len=max_len)
+    def __init__(self, model, max_len: int, device, limit: int = 0):
+        self.model, self.device = model, device
+        # 7iwd: each step attends over the whole buffer, filled or not, so the
+        # buffer starts at what the prompt needs and doubles as the reply grows
+        # (grow()), up to `limit`. Sized for the longest reply up front, Prime
+        # decoded at 13.8 t/s against 41 for the same 3300 tokens.
+        self.limit = max(limit, max_len)
         text_config = model.config.get_text_config()
         self.window = int(_cfg_attr(text_config, "sliding_window", 0) or 0)
         layer_types = set(_cfg_attr(text_config, "layer_types", []) or ["full_attention"])
         unknown = layer_types - {"full_attention", "sliding_attention"}
         if unknown or ("sliding_attention" in layer_types and not self.window):
             raise ValueError(f"unsupported attention layer types for graph decode: {sorted(unknown) or layer_types}")
-        dtype = model.get_output_embeddings().weight.dtype
-        self._min = torch.finfo(dtype).min
-        self._kv_idx = torch.arange(max_len, device=device).view(1, 1, 1, max_len)
-        self._masks = {t: torch.zeros((1, 1, 1, max_len), dtype=dtype, device=device) for t in layer_types}
+        self._dtype = model.get_output_embeddings().weight.dtype
+        self._min = torch.finfo(self._dtype).min
+        self._layer_types = layer_types
+        self._alloc(max_len)
         self.pos = 0
         self.graphs: dict = {}      # key -> (graph, logits_out, hidden_out)
         self.failed: set = set()    # keys whose capture failed
         self._tok = torch.zeros((1, 1), dtype=torch.long, device=device)
         self._cache_pos = torch.zeros((1,), dtype=torch.long, device=device)
         self._pointers: list = []
+
+    def _alloc(self, max_len: int):
+        from transformers import StaticCache
+        from transformers.cache_utils import StaticLayer
+        self.max_len = max_len
+        self.kv = StaticCache(config=self.model.config, max_cache_len=max_len)
+        for i, layer in enumerate(self.kv.layers):
+            if getattr(layer, "is_sliding", False):
+                self.kv.layers[i] = StaticLayer(max_cache_len=max_len)
+        self._kv_idx = torch.arange(max_len, device=self.device).view(1, 1, 1, max_len)
+        self._masks = {t: torch.zeros((1, 1, 1, max_len), dtype=self._dtype, device=self.device)
+                       for t in self._layer_types}
+
+    def grow(self):
+        """Double the buffer (up to the limit), keeping what's written. The
+        graphs recorded the old buffer's addresses, so they are recorded again
+        on the next step (~0.4 s each)."""
+        new_len = min(self.limit, self.max_len * 2)
+        if new_len <= self.max_len:
+            raise RuntimeError(f"static KV cache full ({self.max_len} tokens)")
+        old, n = self.kv.layers, self.pos
+        self.graphs.clear()
+        self._alloc(new_len)
+        for was, now in zip(old, self.kv.layers):
+            if not getattr(was, "is_initialized", False):
+                continue
+            now.lazy_initialization(was.keys[:, :, :1], was.values[:, :, :1])
+            now.keys[:, :, :n].copy_(was.keys[:, :, :n])
+            now.values[:, :, :n].copy_(was.values[:, :, :n])
+            now.cumulative_length.fill_(n)
+        was = now = old = None
+        self._pointers = [layer.cumulative_length for layer in self.kv.layers if getattr(layer, "is_initialized", False)]
+        gc.collect()
+        torch.cuda.empty_cache()
+        logger.info("CUDA-graph decoder: grew static KV to %d tokens at position %d", new_len, n)
 
     def drop_graphs(self):
         """Forget recorded graphs (the model's modules or weights changed)."""
@@ -1083,7 +1139,7 @@ class _GraphDecoder:
         """Feed one token; returns (logits [1, vocab], hidden_states or None).
         `key` is (active adapter, capture hidden states)."""
         if self.pos >= self.max_len:
-            raise RuntimeError(f"static KV cache full ({self.max_len} tokens)")
+            self.grow()
         self._tok.copy_(next_id.view(1, 1))
         if key not in self.graphs and key not in self.failed:
             try:
@@ -1822,11 +1878,18 @@ class GAIAEngine:
 
     # ── CUDA-graph decode (uapv) ─────────────────────────────────────────
 
-    def _graph_decoder_for(self, needed_len: int, key=None):
+    def _graph_decoder_for(self, needed_len: int, key=None, start_len: int = 0):
         """The static-KV / CUDA-graph decoder for a text request, or None to use
-        the dynamic-cache loop. Reused across requests; grown (never shrunk)
-        when a request needs more room; skipped when VRAM is short or when
-        recording a graph for `key` (active adapter, hidden states) failed."""
+        the dynamic-cache loop. Reused across requests; grown when a request
+        needs more room; skipped when VRAM is short or when recording a graph
+        for `key` (active adapter, hidden states) failed.
+
+        `needed_len` is the longest the request can get (prompt + max_tokens);
+        `start_len`, when given, is what it needs at first (prompt + a little):
+        the buffer starts there and doubles during the reply up to needed_len
+        (7iwd), if VRAM allows growing that far; otherwise it is sized for
+        needed_len at once, as before."""
+        start = min(start_len, needed_len) if start_len else needed_len
         if not GRAPH_DECODE_ENABLED or self.device != "cuda" or getattr(self, "_graph_disabled", False):
             return None
         if getattr(self.model.config, "model_type", None) not in _GRAPH_VERIFIED_MODEL_TYPES:
@@ -1834,37 +1897,43 @@ class GAIAEngine:
         gd = getattr(self, "_graph_decoder", None)
         if gd is not None and key in gd.failed:
             return None
-        if gd is not None and gd.model is self.model and gd.max_len >= needed_len:
+        if gd is not None and gd.model is self.model and gd.max_len >= start and _growth_fits(self.model, gd, needed_len):
             # xani: each decode step costs in proportion to the static KV, and
             # it only grew: one 9K prompt left Prime at 14 t/s (47 at 2048)
             # until a restart. After a few requests in a row that need a
             # quarter of it or less, rebuild it to fit them.
-            if gd.max_len > _GRAPH_MIN_LEN and needed_len * _GRAPH_SHRINK_RATIO <= gd.max_len:
+            if gd.max_len > _GRAPH_MIN_LEN and start * _GRAPH_SHRINK_RATIO <= gd.max_len:
                 self._graph_small_streak = getattr(self, "_graph_small_streak", 0) + 1
             else:
                 self._graph_small_streak = 0
             if self._graph_small_streak < _GRAPH_SHRINK_AFTER:
+                gd.limit = max(gd.max_len, _pow2_at_least(needed_len))
                 return gd
             self._graph_small_streak = 0
             logger.info("CUDA-graph decoder: shrinking static KV from %d tokens (recent requests need <= %d)",
-                        gd.max_len, needed_len)
+                        gd.max_len, start)
             length = _GRAPH_MIN_LEN
         else:
             self._graph_small_streak = 0
             length = max(_GRAPH_MIN_LEN, gd.max_len if gd is not None else 0)
-        while length < needed_len:
+        limit = max(length, _pow2_at_least(needed_len))
+        while length < start:
             length *= 2
         self._drop_graph_decoder()
         try:
-            need_mb = _static_kv_bytes_per_token(self.model.config.get_text_config()) * length / 2 ** 20
+            per_token = _static_kv_bytes_per_token(self.model.config.get_text_config()) / 2 ** 20
             torch.cuda.empty_cache()  # our own cached blocks read as used below
             free_mb = torch.cuda.mem_get_info()[0] / 2 ** 20
+            # Growing to the limit holds the last buffer and the next at once.
+            if length < limit and free_mb < per_token * (limit + limit // 2) + _GRAPH_VRAM_MARGIN_MB:
+                length = limit
+            need_mb = per_token * length
             if free_mb < need_mb + _GRAPH_VRAM_MARGIN_MB:
                 logger.info("CUDA-graph decode skipped: static KV for %d tokens needs %.0fMB, %.0fMB free",
                             length, need_mb, free_mb)
                 return None
-            self._graph_decoder = _GraphDecoder(self.model, length, self.model.device)
-            logger.info("CUDA-graph decoder: static KV %d tokens (~%.0fMB)", length, need_mb)
+            self._graph_decoder = _GraphDecoder(self.model, length, self.model.device, limit=limit)
+            logger.info("CUDA-graph decoder: static KV %d tokens (~%.0fMB), may grow to %d", length, need_mb, limit)
             return self._graph_decoder
         except Exception as e:
             self._graph_disabled = True
@@ -2579,7 +2648,8 @@ class GAIAEngine:
             # (seq_len × 262k vocab → ~1-1.4GB) OOMs the prefill on a 16GB GPU.
             # uapv: text requests decode through the static-KV CUDA-graph
             # decoder when it fits; otherwise the dynamic-cache loop below.
-            _gd = self._graph_decoder_for(total_input + max_tokens + 1, (getattr(self, "_active_adapter", None), capture))
+            _gd = self._graph_decoder_for(total_input + max_tokens + 1, (getattr(self, "_active_adapter", None), capture),
+                                          start_len=total_input + _GRAPH_START_AHEAD)
             out = None
             if _gd is not None:
                 try:
@@ -2904,7 +2974,8 @@ class GAIAEngine:
             # logits_to_keep=1: only the last position's logits are needed for
             # next-token generation. Computing them for the whole prompt
             # (seq_len × 262k vocab → ~1-1.4GB) OOMs the prefill on a 16GB GPU.
-            _gd = self._graph_decoder_for(input_ids.shape[1] + max_tokens + 1, (getattr(self, "_active_adapter", None), _capture))
+            _gd = self._graph_decoder_for(input_ids.shape[1] + max_tokens + 1, (getattr(self, "_active_adapter", None), _capture),
+                                          start_len=input_ids.shape[1] + _GRAPH_START_AHEAD)
             out = None
             if _gd is not None:
                 try:

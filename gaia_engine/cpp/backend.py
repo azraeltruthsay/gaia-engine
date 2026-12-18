@@ -11,6 +11,7 @@ Used by manager.py as the 'cpp' backend when gaia_cpp extension is available.
 Falls back gracefully if the extension is missing (non-Prime tiers).
 """
 
+import contextlib
 import json
 import logging
 import re
@@ -181,7 +182,15 @@ class GaiaCppBackendAdapter:
         # scarce one there); GAIA_CPP_KV_TYPE otherwise / as the fallback.
         kv_type = ((os.environ.get("GAIA_CPP_KV_TYPE_GPU") if n_gpu_layers else None)
                    or os.environ.get("GAIA_CPP_KV_TYPE", "f16") or "f16")
+        # 995m.1: GAIA_CPP_SLOTS requests decoded together (1 = one at a time,
+        # today's path). Each slot gets the full n_ctx in a shared cache.
+        try:
+            slots = max(1, int(os.environ.get("GAIA_CPP_SLOTS", "1") or 1))
+        except ValueError:
+            slots = 1
         args = [model_path, n_gpu_layers, [], n_ctx, n_threads, n_threads_batch, kv_type]
+        if slots > 1:
+            args.append(slots)
         while True:
             try:
                 self._backend = LlamaCppBackend(*args)
@@ -189,9 +198,14 @@ class GaiaCppBackendAdapter:
             except TypeError:
                 if len(args) <= 5:
                     raise
+                if len(args) == 8:
+                    logger.warning("gaia_cpp: GAIA_CPP_SLOTS=%d ignored (extension predates it)", slots)
                 if len(args) == 7 and kv_type != "f16":
                     logger.warning("gaia_cpp: GAIA_CPP_KV_TYPE=%s ignored (extension predates it)", kv_type)
                 args.pop()
+        self.slots = (self._backend.n_slots() if hasattr(self._backend, "n_slots") else 1)
+        if self.slots > 1:
+            logger.info("gaia_cpp: %d slots: requests are decoded together", self.slots)
         if hasattr(self._backend, "kv_type"):
             logger.info("gaia_cpp: KV cache %s", self._backend.kv_type())
 
@@ -214,6 +228,8 @@ class GaiaCppBackendAdapter:
         )
 
         self._request_lock = threading.Lock()  # single active request guard
+        self._inflight = 0                     # 995m.1: generations running (slots > 1)
+        self._inflight_lock = threading.Lock()
         self._kv_last: dict = {}  # last kv_stats read, served while a request runs
         self._lora_path: Optional[str] = None
 
@@ -311,7 +327,7 @@ class GaiaCppBackendAdapter:
         never waits on a running request."""
         if not hasattr(self._backend, "mtp_stats"):
             return {}
-        if not self._request_lock.acquire(blocking=False):
+        if self._busy() or not self._request_lock.acquire(blocking=False):
             return {**self._mtp_last, "busy": True}
         try:
             self._mtp_last = dict(self._backend.mtp_stats())
@@ -321,6 +337,26 @@ class GaiaCppBackendAdapter:
             return {"error": str(e)}
         finally:
             self._request_lock.release()
+
+    @contextlib.contextmanager
+    def _generation(self):
+        """One request at a time on one slot (the request lock); with several
+        slots the extension schedules them, and this only counts them so the
+        stats readers don't call in while one runs (995m.1)."""
+        if getattr(self, "slots", 1) <= 1:
+            with self._request_lock:
+                yield
+            return
+        with self._inflight_lock:
+            self._inflight += 1
+        try:
+            yield
+        finally:
+            with self._inflight_lock:
+                self._inflight -= 1
+
+    def _busy(self) -> bool:
+        return getattr(self, "slots", 1) > 1 and self._inflight > 0
 
     # ── KV cache control (d12t) ───────────────────────────────────────────────
 
@@ -336,7 +372,7 @@ class GaiaCppBackendAdapter:
         """
         if not self._kv_control:
             return {}
-        if not self._request_lock.acquire(blocking=False):
+        if self._busy() or not self._request_lock.acquire(blocking=False):
             return {**self._kv_last, "busy": True}
         try:
             self._kv_last = dict(self._backend.kv_stats())
@@ -535,7 +571,7 @@ class GaiaCppBackendAdapter:
             write_fn(f"data: {json.dumps(chunk)}\n\n".encode())
 
         text = None
-        with self._request_lock:
+        with self._generation():
             if media:
                 result = self._call(self._backend.generate_media, repetition_penalty,
                                     prompt, media, token_callback, max_tokens, temperature, top_p, 0,
@@ -628,7 +664,7 @@ class GaiaCppBackendAdapter:
                                     native_thinking=native_thinking)
 
         text = None
-        with self._request_lock:
+        with self._generation():
             if media:
                 result = self._call(self._backend.generate_media, repetition_penalty,
                                     prompt, media, None, max_tokens, temperature, top_p, 0,
@@ -734,7 +770,7 @@ class GaiaCppBackendAdapter:
 
     def complete_json(self, prompt: str, max_tokens: int = 512, temperature: float = 0.7,
                       top_p: float = 0.9, repetition_penalty: float = 1.0) -> dict:
-        with self._request_lock:
+        with self._generation():
             result = self._call(self._backend.generate, repetition_penalty,
                                 prompt, max_tokens, temperature, top_p, 0, False)
         self._log_reuse(result)
@@ -759,7 +795,7 @@ class GaiaCppBackendAdapter:
                          "choices": [{"index": 0, "text": delta, "finish_reason": None}]}
                 write_fn(f"data: {json.dumps(chunk)}\n\n".encode())
 
-        with self._request_lock:
+        with self._generation():
             result = self._call(self._backend.generate_stream, repetition_penalty,
                                 prompt, token_callback, max_tokens, temperature, top_p, 0, False)
         self._log_reuse(result)

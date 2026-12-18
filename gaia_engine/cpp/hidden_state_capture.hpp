@@ -47,6 +47,15 @@ struct HiddenStateCaptureState {
     // false preserves the last-token behavior the polygraph expects.
     std::atomic<bool> all_tokens{false};
 
+    // 995m.1: a batched step (several requests at once) captures the rows
+    // that produce logits, one per request, in batch order. `rows` holds their
+    // positions in the batch and `batch_tokens` its size. A layer tensor that
+    // spans the whole batch is read at those rows; the last layer, cut to the
+    // output rows only, is read in order. Empty = last token (one request).
+    // Set by the decoding thread before llama_decode, read during it.
+    std::vector<int64_t> rows;
+    int64_t batch_tokens = 0;
+
     // Populated during llama_decode(). Read after decode returns.
     // Protected by mtx during writes from the callback.
     std::unordered_map<int, LayerCapture> captures;
@@ -143,7 +152,18 @@ static bool gaia_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
     // Python side reshapes flat → (n_captured_tokens, n_embd).
     const bool grab_all = state->all_tokens.load(std::memory_order_acquire);
     const int64_t first_tok = grab_all ? 0 : (n_tokens - 1);
-    const int64_t count_tok = grab_all ? n_tokens : 1;
+    int64_t count_tok = grab_all ? n_tokens : 1;
+    // 995m.1: batched rows (see `rows`). row_at(k) is the tensor row to copy.
+    const bool by_rows = !grab_all && !state->rows.empty();
+    const bool rows_full = by_rows && n_tokens == state->batch_tokens;
+    if (by_rows) {
+        if (!rows_full && n_tokens != static_cast<int64_t>(state->rows.size())) return false;
+        count_tok = static_cast<int64_t>(state->rows.size());
+    }
+    auto row_at = [&](int64_t k) -> int64_t {
+        if (!by_rows) return first_tok + k;
+        return rows_full ? state->rows[static_cast<size_t>(k)] : k;
+    };
 
     LayerCapture cap;
     cap.layer_idx = layer;
@@ -152,7 +172,7 @@ static bool gaia_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
 
     if (t->type == GGML_TYPE_F32) {
         for (int64_t k = 0; k < count_tok; ++k) {
-            size_t byte_offset = static_cast<size_t>(first_tok + k) * t->nb[1];
+            size_t byte_offset = static_cast<size_t>(row_at(k)) * t->nb[1];
             ggml_backend_tensor_get(
                 t, cap.data.data() + static_cast<size_t>(k) * static_cast<size_t>(n_embd),
                 byte_offset, static_cast<size_t>(n_embd) * sizeof(float));
@@ -160,7 +180,7 @@ static bool gaia_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
     } else if (t->type == GGML_TYPE_F16) {
         std::vector<uint16_t> f16_buf(static_cast<size_t>(n_embd));
         for (int64_t k = 0; k < count_tok; ++k) {
-            size_t byte_offset = static_cast<size_t>(first_tok + k) * t->nb[1];
+            size_t byte_offset = static_cast<size_t>(row_at(k)) * t->nb[1];
             ggml_backend_tensor_get(t, f16_buf.data(), byte_offset,
                                     static_cast<size_t>(n_embd) * sizeof(uint16_t));
             float* out = cap.data.data() + static_cast<size_t>(k) * static_cast<size_t>(n_embd);

@@ -49,6 +49,9 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <condition_variable>
+#include <deque>
+#include <memory>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -118,6 +121,38 @@ static long long gaia_gpu_delta(size_t before) {
 
 // Internal result uses raw C++ vectors — no Python objects.
 // Converted to numpy in the pybind11 wrappers AFTER re-acquiring the GIL.
+// 4xn2/995m.1: a token can end inside a multi-byte character. Text crosses to
+// Python only in whole characters: a str can't hold half of one.
+// The length of `s` up to its last complete UTF-8 character.
+static size_t gaia_utf8_complete_len(const std::string& s) {
+    const size_t n = s.size();
+    for (size_t back = 1; back <= 4 && back <= n; ++back) {
+        const unsigned char c = static_cast<unsigned char>(s[n - back]);
+        if ((c & 0xC0) == 0x80) continue;  // continuation byte: keep looking
+        size_t need = 1;
+        if ((c & 0xE0) == 0xC0) need = 2;
+        else if ((c & 0xF0) == 0xE0) need = 3;
+        else if ((c & 0xF8) == 0xF0) need = 4;
+        return back >= need ? n : n - back;
+    }
+    return n;
+}
+
+// Passes text on to `cb` in whole characters; an unfinished one waits for the
+// rest. What is still unfinished at the end is dropped.
+struct GaiaUtf8Stream {
+    std::function<void(const std::string&)> cb;
+    std::string held;
+    void push(const std::string& piece) {
+        if (!cb) return;
+        held += piece;
+        const size_t n = gaia_utf8_complete_len(held);
+        if (n == 0) return;
+        cb(held.substr(0, n));
+        held.erase(0, n);
+    }
+};
+
 struct GenerateResult {
     std::string text;
     int prompt_tokens = 0;
@@ -156,9 +191,10 @@ public:
         int n_ctx,
         int n_threads,
         int n_threads_batch,
-        const std::string& kv_type
+        const std::string& kv_type,
+        int n_slots = 1
     )
-        : model_path_(model_path), n_gpu_layers_(n_gpu_layers)
+        : model_path_(model_path), n_gpu_layers_(n_gpu_layers), n_slots_(std::max(1, n_slots))
     {
         llama_backend_init();
         if (n_gpu_layers != 0 && !gaia_gpu_visible())
@@ -194,6 +230,14 @@ public:
         llama_context_params cparams = llama_context_default_params();
         cparams.n_ctx = static_cast<uint32_t>(n_ctx);
         cparams.n_batch = static_cast<uint32_t>(n_ctx);
+        // 995m.1: several requests at once. Each slot is its own sequence
+        // (1..n_slots; 0 stays the single-request path's), all in one cache
+        // shared by every sequence, sized so each request still has n_ctx.
+        if (n_slots_ > 1) {
+            cparams.n_ctx = static_cast<uint32_t>(n_ctx) * static_cast<uint32_t>(n_slots_);
+            cparams.n_seq_max = static_cast<uint32_t>(n_slots_ + 1);
+            cparams.kv_unified = true;
+        }
         cparams.n_threads = (n_threads > 0)
             ? n_threads
             : static_cast<int>(std::thread::hardware_concurrency() / 2);
@@ -227,9 +271,18 @@ public:
             throw std::runtime_error("Failed to create llama context");
         }
         vram_main_ = n_gpu_layers != 0 ? gaia_gpu_delta(gpu_free0) : 0;
+        if (n_slots_ > 1) {
+            slots_.resize(static_cast<size_t>(n_slots_));
+            sched_thread_ = std::thread([this] { _sched_loop(); });
+        }
     }
 
     ~LlamaCppBackend() {
+        if (sched_thread_.joinable()) {
+            { std::lock_guard<std::mutex> lk(sched_mtx_); sched_stop_ = true; }
+            sched_cv_.notify_all();
+            sched_thread_.join();
+        }
         _free_mtp();
         if (mtmd_) { mtmd_free(mtmd_); mtmd_ = nullptr; }
         lora_adapters_.clear();  // adapter memory managed by llama_model_free in b8250+
@@ -250,9 +303,14 @@ public:
         bool capture_hidden,
         float repeat_penalty = 1.0f
     ) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        if (_batched(capture_hidden))
+            return _generate_batched(prompt, nullptr, max_tokens, temperature, top_p, top_k,
+                                     capture_hidden, repeat_penalty);
+        ExclusiveLock lock(this);
         repeat_penalty_ = repeat_penalty;
-        return _generate_impl(prompt, nullptr, max_tokens, temperature, top_p, top_k, capture_hidden);
+        GenerateResult r = _generate_impl(prompt, nullptr, max_tokens, temperature, top_p, top_k, capture_hidden);
+        r.text.resize(gaia_utf8_complete_len(r.text));
+        return r;
     }
 
     // ── generate_stream() ────────────────────────────────────────────────────
@@ -271,9 +329,17 @@ public:
         bool capture_hidden,
         float repeat_penalty = 1.0f
     ) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        if (_batched(capture_hidden))
+            return _generate_batched(prompt, token_callback, max_tokens, temperature, top_p, top_k,
+                                     capture_hidden, repeat_penalty);
+        ExclusiveLock lock(this);
         repeat_penalty_ = repeat_penalty;
-        return _generate_impl(prompt, token_callback, max_tokens, temperature, top_p, top_k, capture_hidden);
+        GaiaUtf8Stream out{token_callback, {}};
+        auto cb = token_callback ? std::function<void(const std::string&)>(
+            [&out](const std::string& p) { out.push(p); }) : nullptr;
+        GenerateResult r = _generate_impl(prompt, cb, max_tokens, temperature, top_p, top_k, capture_hidden);
+        r.text.resize(gaia_utf8_complete_len(r.text));
+        return r;
     }
 
     // ── LoRA adapter management ───────────────────────────────────────────────
@@ -289,7 +355,7 @@ public:
     // The adapter modifies the model weights in-place during forward pass.
 
     bool load_lora(const std::string& path, float scale) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this);
         _invalidate_kv();  // cached KV was computed with the old adapters
 
         llama_adapter_lora* adapter = llama_adapter_lora_init(model_, path.c_str());
@@ -323,7 +389,7 @@ public:
     }
 
     void clear_lora() {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this);
         _invalidate_kv();
 
         // Detach all adapters from context
@@ -340,7 +406,7 @@ public:
     // Returns "" on success, else why it could not be enabled (the backend
     // then runs exactly as before).
     std::string enable_mtp(const std::string& draft_path, int n_max) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this);
         _free_mtp();
         const size_t gpu_free0 = n_gpu_layers_ != 0 ? gaia_gpu_free_bytes() : 0;
 
@@ -396,13 +462,15 @@ public:
     }
 
     void disable_mtp() {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this);
         _free_mtp();
         _invalidate_kv();
     }
 
     py::dict mtp_stats() {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        // Called with the GIL held: never wait behind a request (995m.1).
+        std::unique_lock<std::mutex> lock(inference_mtx_, std::try_to_lock);
+        if (!lock.owns_lock()) { py::dict busy; busy["busy"] = true; return busy; }
         py::dict d;
         d["enabled"] = spec_ != nullptr;
         d["draft_model"] = mtp_path_;
@@ -424,7 +492,7 @@ public:
     // llama.cpp's own default gave fewer and lost a vision test.
 
     std::string load_mmproj(const std::string& path, int image_tokens) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this);
         if (mtmd_) { mtmd_free(mtmd_); mtmd_ = nullptr; vram_mmproj_ = 0; }
         const size_t gpu_free0 = n_gpu_layers_ != 0 ? gaia_gpu_free_bytes() : 0;
         mtmd_context_params p = mtmd_context_params_default();
@@ -462,7 +530,7 @@ public:
         bool capture_hidden,
         float repeat_penalty = 1.0f
     ) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this);
         repeat_penalty_ = repeat_penalty;
         if (!mtmd_) throw std::runtime_error("no projector loaded (load_mmproj)");
 
@@ -554,14 +622,14 @@ public:
     // ── KV cache control (d12t) ─────────────────────────────────────────────
 
     void set_prefix_reuse(bool enabled) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this, /*drops_slots=*/false);
         prefix_reuse_ = enabled;
         if (!enabled) _invalidate_kv();
     }
 
     // Shortest prompt read worth a snapshot (tokens evaluated).
     void set_snapshot_min_tokens(int n) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this, /*drops_slots=*/false);
         min_snapshot_tokens_ = static_cast<size_t>(std::max(1, n));
     }
 
@@ -569,20 +637,20 @@ public:
     // snapshot holds the full KV for its prompt: ~144 KB/token for an 8B
     // model with 36 layers and 8 KV heads, so ~430 MB at 3k tokens.
     void set_snapshot_slots(int n) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this, /*drops_slots=*/false);
         snapshot_slots_ = std::max(0, n);
         _evict_snapshots();
     }
 
     void clear_kv() {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this);
         _invalidate_kv();
     }
 
     // Persist the live KV (the last request's prompt + reply) to `path`.
     // Returns the number of tokens saved (0 = nothing to save / failed).
     int save_state(const std::string& path) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this, /*drops_slots=*/false);
         if (kv_tokens_.empty()) return 0;
         size_t n = llama_state_seq_save_file(ctx_, path.c_str(), 0,
                                              kv_tokens_.data(), kv_tokens_.size());
@@ -593,7 +661,7 @@ public:
     // pinned snapshot (never evicted) so later requests can build on it.
     // Returns the number of tokens loaded (0 = failed; the cache is then empty).
     int load_state(const std::string& path) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this);
         _invalidate_kv();
         std::vector<llama_token> toks(static_cast<size_t>(llama_n_ctx(ctx_)));
         size_t n_tok = 0;
@@ -610,10 +678,20 @@ public:
     }
 
     py::dict kv_stats() {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        // Called with the GIL held: never wait behind a request (995m.1).
+        std::unique_lock<std::mutex> lock(inference_mtx_, std::try_to_lock);
+        if (!lock.owns_lock()) { py::dict busy; busy["busy"] = true; return busy; }
         py::dict d;
         d["prefix_reuse"] = prefix_reuse_;
         d["cached_tokens"] = static_cast<int>(kv_tokens_.size());
+        d["slots"] = n_slots_;
+        if (n_slots_ > 1) {
+            py::list sl;
+            for (auto& s : slots_) sl.append(static_cast<int>(s.kv.size()));
+            d["slot_cached_tokens"] = sl;
+            d["batched_steps"] = stat_batched_steps_;
+            d["batched_rows"] = stat_batched_rows_;
+        }
         d["snapshot_slots"] = snapshot_slots_;
         d["snapshot_min_tokens"] = static_cast<long long>(min_snapshot_tokens_);
         py::list snaps;
@@ -648,6 +726,7 @@ public:
     bool has_gpu()      const { return n_gpu_layers_ != 0; }  // layers offloaded (frlp; was a TODO returning false)
     std::string model_path() const { return model_path_; }
     std::string kv_type() const { return kv_type_; }
+    int slots() const { return n_slots_; }
     // MB of GPU memory this backend allocated (model + context, MTP draft,
     // projector), measured at load; 0 on the CPU.
     long long vram_mb() const { return (vram_main_ + vram_mtp_ + vram_mmproj_) / (1024 * 1024); }
@@ -666,7 +745,7 @@ public:
     }
 
     void set_capture_layers(std::vector<int> layers) {
-        std::lock_guard<std::mutex> lock(inference_mtx_);
+        ExclusiveLock lock(this);
         capture_state_.capture_layers = std::move(layers);
     }
 
@@ -800,6 +879,389 @@ private:
         return out;
     }
 
+    // ── Several requests at once (995m.1) ─────────────────────────────────
+    // With n_slots_ > 1 a scheduler thread owns the context while any slot is
+    // busy: each step decodes one batch holding every generating request's
+    // next token plus a chunk of a new request's prompt, then samples each
+    // request from its own row with its own sampler. Callers wait for their
+    // text and run their callbacks on their own thread (the scheduler never
+    // touches Python). Slot i is sequence i+1; sequence 0 belongs to the
+    // paths that run alone (MTP, images, a full-prompt capture), which take
+    // ExclusiveLock: new requests wait while one is queued, and the batch
+    // finishes what it has before handing the context over.
+    struct SlotReq {
+        std::vector<llama_token> prompt;
+        int max_tokens = 0;
+        float temperature = 0.7f, top_p = 0.9f, penalty = 1.0f;
+        int top_k = 0;
+        bool capture = false;
+        std::mutex m;
+        std::condition_variable cv;
+        std::deque<std::string> pieces;
+        bool done = false;
+        std::string error;
+        GenerateResult result;
+        // scheduler-only
+        int slot = -1;
+        size_t fed = 0;              // prompt tokens in the KV so far
+        bool sampling = false;       // prompt read; generating
+        bool last = false;           // max_tokens reached: its last token is fed, not sampled after
+        llama_token next = LLAMA_TOKEN_NULL;
+        int n_gen = 0;
+        llama_sampler* smpl = nullptr;
+        std::string text;
+        std::unordered_map<int, std::vector<float>> hidden;
+    };
+    struct Slot {
+        std::vector<llama_token> kv;   // tokens in this sequence's KV
+        bool busy = false;
+    };
+
+    // Run-alone lock: holds inference_mtx_ for an operation that uses the
+    // context by itself. Counting the waiters stops the scheduler admitting
+    // new requests; drops_slots: the operation may clear or change the whole
+    // cache (most do), so the slots' cached prompts are let go afterwards.
+    struct ExclusiveLock {
+        LlamaCppBackend* b;
+        bool drops;
+        std::unique_lock<std::mutex> lk;
+        ExclusiveLock(LlamaCppBackend* be, bool drops_slots = true)
+            : b(be), drops(drops_slots) {
+            b->exclusive_waiting_.fetch_add(1);
+            lk = std::unique_lock<std::mutex>(b->inference_mtx_);
+            b->exclusive_waiting_.fetch_sub(1);
+        }
+        ~ExclusiveLock() {
+            if (drops) b->_drop_slot_caches();
+            lk.unlock();
+            b->sched_cv_.notify_all();
+        }
+    };
+
+    int n_slots_ = 1;
+    std::vector<Slot> slots_;
+    std::mutex sched_mtx_;
+    std::condition_variable sched_cv_;
+    std::deque<std::shared_ptr<SlotReq>> pending_;
+    int n_active_ = 0;                     // under sched_mtx_
+    bool sched_stop_ = false;              // under sched_mtx_
+    std::atomic<int> exclusive_waiting_{0};
+    std::thread sched_thread_;
+    long long stat_batched_steps_ = 0, stat_batched_rows_ = 0;
+    static constexpr int kPrefillChunk = 512;  // prompt tokens per step while others generate
+
+    // Forget what the slots' sequences hold (call with inference_mtx_ held).
+    void _drop_slot_caches() {
+        if (slots_.empty()) return;
+        llama_memory_t mem = llama_get_memory(ctx_);
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].busy) continue;
+            if (!slots_[i].kv.empty()) llama_memory_seq_rm(mem, static_cast<llama_seq_id>(i + 1), -1, -1);
+            slots_[i].kv.clear();
+        }
+    }
+
+    bool _sched_idle() {
+        std::lock_guard<std::mutex> lk(sched_mtx_);
+        return pending_.empty() && n_active_ == 0;
+    }
+
+    // Whether a plain request goes to the scheduler. Core's MTP draft is
+    // faster for a request on its own, so it keeps the run-alone path while
+    // nothing else is waiting or running; a full-prompt capture always does.
+    bool _batched(bool capture_hidden) {
+        if (n_slots_ <= 1) return false;
+        if (capture_hidden && capture_state_.all_tokens.load(std::memory_order_acquire)) return false;
+        if (spec_ && _sched_idle()) return false;
+        return true;
+    }
+
+    GenerateResult _generate_batched(
+        const std::string& prompt, std::function<void(const std::string&)> token_cb,
+        int max_tokens, float temperature, float top_p, int top_k, bool capture_hidden,
+        float repeat_penalty
+    ) {
+        auto r = std::make_shared<SlotReq>();
+        r->prompt = _tokenize(prompt, true);
+        r->max_tokens = max_tokens;
+        r->temperature = temperature;
+        r->top_p = top_p;
+        r->top_k = top_k;
+        r->penalty = repeat_penalty;
+        r->capture = capture_hidden && !capture_state_.capture_layers.empty();
+        if (r->prompt.empty()) return r->result;
+        {
+            std::lock_guard<std::mutex> lk(sched_mtx_);
+            if (sched_stop_) throw std::runtime_error("backend is shutting down");
+            pending_.push_back(r);
+        }
+        sched_cv_.notify_all();
+
+        GaiaUtf8Stream out{token_cb, {}};
+        for (;;) {
+            std::deque<std::string> got;
+            bool done;
+            {
+                std::unique_lock<std::mutex> lk(r->m);
+                r->cv.wait(lk, [&] { return r->done || !r->pieces.empty(); });
+                got.swap(r->pieces);
+                done = r->done;
+            }
+            for (auto& p : got) out.push(p);
+            if (done) break;
+        }
+        if (!r->error.empty()) throw std::runtime_error(r->error);
+        GenerateResult res = std::move(r->result);
+        res.text.resize(gaia_utf8_complete_len(res.text));
+        return res;
+    }
+
+    void _sched_loop() {
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(sched_mtx_);
+                sched_cv_.wait(lk, [&] {
+                    return sched_stop_ || (!pending_.empty() && exclusive_waiting_.load() == 0);
+                });
+                if (sched_stop_) {
+                    for (auto& r : pending_) _finish(r, "backend is shutting down", /*counted=*/false);
+                    pending_.clear();
+                    return;
+                }
+            }
+            std::unique_lock<std::mutex> inf(inference_mtx_);
+            try {
+                _run_episode();
+            } catch (const std::exception& e) {
+                fprintf(stderr, "gaia_cpp: scheduler step failed: %s\n", e.what());
+            }
+        }
+    }
+
+    // Hand a finished request back to its caller.
+    void _finish(const std::shared_ptr<SlotReq>& r, const std::string& error = "", bool counted = true) {
+        if (r->smpl) { llama_sampler_free(r->smpl); r->smpl = nullptr; }
+        if (r->slot >= 0) slots_[static_cast<size_t>(r->slot)].busy = false;
+        r->result.text = r->text;
+        r->result.completion_tokens = r->n_gen;
+        r->result.hidden_states = std::move(r->hidden);
+        if (counted) {
+            std::lock_guard<std::mutex> lk(sched_mtx_);
+            --n_active_;
+        }
+        {
+            std::lock_guard<std::mutex> lk(r->m);
+            r->error = error;
+            r->done = true;
+        }
+        r->cv.notify_all();
+    }
+
+    // Take waiting requests into free slots (inference_mtx_ held). A request
+    // takes the free slot whose cached tokens share most of its prompt.
+    void _admit(std::vector<std::shared_ptr<SlotReq>>& active) {
+        llama_memory_t mem = llama_get_memory(ctx_);
+        while (static_cast<int>(active.size()) < n_slots_ && exclusive_waiting_.load() == 0) {
+            std::shared_ptr<SlotReq> r;
+            {
+                std::lock_guard<std::mutex> lk(sched_mtx_);
+                if (pending_.empty()) return;
+                r = pending_.front();
+                pending_.pop_front();
+                ++n_active_;
+            }
+            int best = -1;
+            size_t best_n = 0;
+            for (int i = 0; i < n_slots_; ++i) {
+                if (slots_[static_cast<size_t>(i)].busy) continue;
+                size_t n = _common_prefix(slots_[static_cast<size_t>(i)].kv, r->prompt);
+                if (best < 0 || n > best_n) { best = i; best_n = n; }
+            }
+            Slot& sl = slots_[static_cast<size_t>(best)];
+            const llama_seq_id seq = static_cast<llama_seq_id>(best + 1);
+            size_t reuse = prefix_reuse_ ? best_n : 0;
+            if (reuse >= r->prompt.size()) reuse = r->prompt.size() - 1;  // the last token gives the logits
+            if (!llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(reuse), -1)) {
+                llama_memory_seq_rm(mem, seq, -1, -1);
+                reuse = 0;
+            }
+            sl.kv.resize(reuse);
+            sl.busy = true;
+            r->slot = best;
+            r->fed = reuse;
+            r->smpl = _build_sampler(r->temperature, r->top_p, r->top_k, r->prompt, r->penalty);
+            r->result.prompt_tokens = static_cast<int>(r->prompt.size());
+            r->result.reused_tokens = static_cast<int>(reuse);
+            r->result.evaluated_tokens = static_cast<int>(r->prompt.size() - reuse);
+            ++stat_requests_;
+            stat_reused_ += static_cast<long long>(reuse);
+            stat_evaluated_ += r->result.evaluated_tokens;
+            active.push_back(r);
+        }
+    }
+
+    // Make room in a full cache: drop sequence 0's cache and idle slots'.
+    bool _make_room() {
+        llama_memory_t mem = llama_get_memory(ctx_);
+        bool freed = false;
+        if (!kv_tokens_.empty()) {
+            llama_memory_seq_rm(mem, 0, -1, -1);
+            kv_tokens_.clear();
+            freed = true;
+        }
+        for (size_t i = 0; i < slots_.size(); ++i) {
+            if (slots_[i].busy || slots_[i].kv.empty()) continue;
+            llama_memory_seq_rm(mem, static_cast<llama_seq_id>(i + 1), -1, -1);
+            slots_[i].kv.clear();
+            freed = true;
+        }
+        return freed;
+    }
+
+    // Decode steps until no slot is busy (inference_mtx_ held).
+    void _run_episode() {
+        const int cap = static_cast<int>(llama_n_batch(ctx_));
+        llama_batch batch = llama_batch_init(cap, 0, 1);
+        std::vector<std::shared_ptr<SlotReq>> active;
+        struct Out { std::shared_ptr<SlotReq> r; int row; };
+        struct Fed { std::shared_ptr<SlotReq> r; int n; bool tok; };  // n prompt tokens, or the sampled token
+
+        for (;;) {
+            _admit(active);
+            if (active.empty()) break;
+
+            batch.n_tokens = 0;
+            std::vector<Out> outs;
+            std::vector<Fed> fed;
+            auto add = [&](llama_token t, llama_pos pos, llama_seq_id seq, bool logits) {
+                const int i = batch.n_tokens++;
+                batch.token[i] = t;
+                batch.pos[i] = pos;
+                batch.n_seq_id[i] = 1;
+                batch.seq_id[i][0] = seq;
+                batch.logits[i] = logits;
+                return i;
+            };
+            bool any_sampling = false;
+            for (auto& r : active) {
+                if (!r->sampling) continue;
+                any_sampling = true;
+                Slot& sl = slots_[static_cast<size_t>(r->slot)];
+                int row = add(r->next, static_cast<llama_pos>(sl.kv.size()), r->slot + 1, true);
+                outs.push_back({r, row});
+                fed.push_back({r, 1, true});
+            }
+            // Prompts: a chunk per step while others generate (they shouldn't
+            // stall behind a long read), the whole room when none do.
+            int budget = any_sampling ? kPrefillChunk : cap - batch.n_tokens;
+            for (auto& r : active) {
+                if (r->sampling || budget <= 0) continue;
+                Slot& sl = slots_[static_cast<size_t>(r->slot)];
+                const int left = static_cast<int>(r->prompt.size() - r->fed);
+                const int n = std::min(left, std::min(budget, cap - batch.n_tokens));
+                if (n <= 0) continue;
+                int last_row = -1;
+                for (int k = 0; k < n; ++k) {
+                    const size_t at = r->fed + static_cast<size_t>(k);
+                    last_row = add(r->prompt[at], static_cast<llama_pos>(sl.kv.size() + k), r->slot + 1,
+                                   at + 1 == r->prompt.size());
+                }
+                if (r->fed + static_cast<size_t>(n) == r->prompt.size()) outs.push_back({r, last_row});
+                fed.push_back({r, n, false});
+                budget -= n;
+            }
+            if (batch.n_tokens == 0) break;  // nothing fits: shouldn't happen
+
+            bool capture = false;
+            for (auto& o : outs) capture = capture || o.r->capture;
+            if (capture) {
+                capture_state_.reset_captures();
+                capture_state_.rows.clear();
+                for (auto& o : outs) capture_state_.rows.push_back(o.row);
+                capture_state_.batch_tokens = batch.n_tokens;
+                capture_state_.active.store(true, std::memory_order_release);
+            }
+            int ret = llama_decode(ctx_, batch);
+            if (ret == 1 && _make_room()) ret = llama_decode(ctx_, batch);
+            if (capture) {
+                capture_state_.active.store(false, std::memory_order_release);
+                capture_state_.rows.clear();
+                capture_state_.batch_tokens = 0;
+            }
+            if (ret != 0) {
+                // Full (or failed): stop these requests with what they have,
+                // as the single path does, and don't trust their caches.
+                for (auto& r : active) {
+                    Slot& sl = slots_[static_cast<size_t>(r->slot)];
+                    llama_memory_seq_rm(llama_get_memory(ctx_), r->slot + 1, -1, -1);
+                    sl.kv.clear();
+                    _finish(r);
+                }
+                active.clear();
+                continue;
+            }
+            ++stat_batched_steps_;
+            stat_batched_rows_ += batch.n_tokens;
+
+            // What is now in each sequence's KV.
+            for (auto& f : fed) {
+                Slot& sl = slots_[static_cast<size_t>(f.r->slot)];
+                if (f.tok) {
+                    sl.kv.push_back(f.r->next);
+                } else {
+                    sl.kv.insert(sl.kv.end(), f.r->prompt.begin() + static_cast<long>(f.r->fed),
+                                 f.r->prompt.begin() + static_cast<long>(f.r->fed) + f.n);
+                    f.r->fed += static_cast<size_t>(f.n);
+                }
+            }
+
+            // Each request's states at its row.
+            if (capture) {
+                std::lock_guard<std::mutex> lk(capture_state_.mtx);
+                for (auto& [layer, c] : capture_state_.captures) {
+                    if (c.n_embd <= 0) continue;
+                    const size_t w = static_cast<size_t>(c.n_embd);
+                    if (c.data.size() != w * outs.size()) continue;
+                    for (size_t k = 0; k < outs.size(); ++k) {
+                        if (!outs[k].r->capture) continue;
+                        outs[k].r->hidden[layer].assign(c.data.begin() + static_cast<long>(k * w),
+                                                        c.data.begin() + static_cast<long>((k + 1) * w));
+                    }
+                }
+            }
+
+            // Sample each request that has logits this step.
+            std::vector<std::shared_ptr<SlotReq>> finished;
+            for (auto& o : outs) {
+                auto& r = o.r;
+                // The single path feeds every sampled token back, the last
+                // too: its readings (and its cache) end at the last token
+                // written. This step fed it; done.
+                if (r->last) { finished.push_back(r); continue; }
+                if (!r->sampling) {
+                    r->sampling = true;
+                    if (r->max_tokens <= 0) { finished.push_back(r); continue; }
+                }
+                llama_token tok = llama_sampler_sample(r->smpl, ctx_, o.row);
+                if (_ends_turn(tok)) { finished.push_back(r); continue; }
+                std::string piece = _token_to_piece(tok);
+                r->text += piece;
+                ++r->n_gen;
+                if (!piece.empty()) {
+                    { std::lock_guard<std::mutex> lk(r->m); r->pieces.push_back(piece); }
+                    r->cv.notify_all();
+                }
+                r->next = tok;
+                if (r->n_gen >= r->max_tokens) r->last = true;
+            }
+            for (auto& r : finished) {
+                _finish(r);
+                active.erase(std::remove(active.begin(), active.end(), r), active.end());
+            }
+        }
+        llama_batch_free(batch);
+    }
+
     HiddenStateCaptureState capture_state_;
     std::mutex inference_mtx_;
     std::vector<llama_adapter_lora*> lora_adapters_;
@@ -838,6 +1300,7 @@ private:
         llama_memory_clear(llama_get_memory(ctx_), true);
         kv_tokens_.clear();
         snapshots_.clear();
+        for (auto& sl : slots_) if (!sl.busy) sl.kv.clear();
     }
 
     // Copy the live KV into a snapshot (replacing one for the same tokens).
@@ -939,14 +1402,16 @@ private:
     // over input_ids (the GAIA engine's torch path defaults to 1.1). It runs
     // first, like HF's logits processors before its warpers.
     llama_sampler* _build_sampler(float temperature, float top_p, int top_k,
-                                  const std::vector<llama_token>& history = {}) {
+                                  const std::vector<llama_token>& history = {},
+                                  float penalty = -1.0f) {  // < 0: repeat_penalty_ (995m.1: per request)
+        if (penalty < 0.0f) penalty = repeat_penalty_;
         llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
         llama_sampler* chain = llama_sampler_chain_init(sparams);
-        const bool penalize = repeat_penalty_ > 0.0f && repeat_penalty_ != 1.0f;
+        const bool penalize = penalty > 0.0f && penalty != 1.0f;
         if (penalize) {
             llama_sampler_chain_add(chain, llama_sampler_init_penalties(
                 llama_vocab_n_tokens(vocab_), static_cast<int32_t>(llama_n_ctx(ctx_)),
-                repeat_penalty_, 0.0f, 0.0f));
+                penalty, 0.0f, 0.0f));
         }
 
         if (top_k > 0) {
@@ -1309,14 +1774,16 @@ PYBIND11_MODULE(gaia_cpp, m) {
         });
 
     py::class_<LlamaCppBackend>(m, "LlamaCppBackend")
-        .def(py::init<const std::string&, int, std::vector<int>, int, int, int, const std::string&>(),
+        .def(py::init<const std::string&, int, std::vector<int>, int, int, int, const std::string&, int>(),
             py::arg("model_path"),
             py::arg("n_gpu_layers")   = 0,
             py::arg("capture_layers") = std::vector<int>{},
             py::arg("n_ctx")          = 4096,
             py::arg("n_threads")      = -1,
             py::arg("n_threads_batch") = -1,
-            py::arg("kv_type")        = std::string("f16"))
+            py::arg("kv_type")        = std::string("f16"),
+            py::arg("n_slots")        = 1)   // 995m.1: requests decoded together
+        .def("n_slots", [](const LlamaCppBackend& self) { return self.slots(); })
 
         .def("generate",
             [](LlamaCppBackend& self,
@@ -1386,14 +1853,14 @@ PYBIND11_MODULE(gaia_cpp, m) {
             py::arg("repeat_penalty") = 1.0f)
 
         .def("load_lora",  &LlamaCppBackend::load_lora,
-            py::arg("path"), py::arg("scale") = 1.0f)
-        .def("clear_lora", &LlamaCppBackend::clear_lora)
+            py::arg("path"), py::arg("scale") = 1.0f, py::call_guard<py::gil_scoped_release>())
+        .def("clear_lora", &LlamaCppBackend::clear_lora, py::call_guard<py::gil_scoped_release>())
         .def("active_adapter_count", &LlamaCppBackend::active_adapter_count)
         // d12t: KV cache control
         .def("set_prefix_reuse",   &LlamaCppBackend::set_prefix_reuse, py::arg("enabled"))
         .def("set_snapshot_slots", &LlamaCppBackend::set_snapshot_slots, py::arg("n"))
         .def("set_snapshot_min_tokens", &LlamaCppBackend::set_snapshot_min_tokens, py::arg("n"))
-        .def("clear_kv",           &LlamaCppBackend::clear_kv)
+        .def("clear_kv",           &LlamaCppBackend::clear_kv, py::call_guard<py::gil_scoped_release>())
         .def("save_state",         &LlamaCppBackend::save_state, py::arg("path"),
              py::call_guard<py::gil_scoped_release>())
         .def("load_state",         &LlamaCppBackend::load_state, py::arg("path"),
@@ -1463,7 +1930,7 @@ PYBIND11_MODULE(gaia_cpp, m) {
         .def("vram_mb",         &LlamaCppBackend::vram_mb)
         .def("architecture",    &LlamaCppBackend::architecture)
         .def("capture_layers",  &LlamaCppBackend::capture_layers)
-        .def("set_capture_layers", &LlamaCppBackend::set_capture_layers)
+        .def("set_capture_layers", &LlamaCppBackend::set_capture_layers, py::call_guard<py::gil_scoped_release>())
         .def("capture_all_tokens", &LlamaCppBackend::capture_all_tokens)
         .def("set_capture_all_tokens", &LlamaCppBackend::set_capture_all_tokens,
             py::arg("enabled"));

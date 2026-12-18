@@ -1120,7 +1120,10 @@ private:
 
     // Decode steps until no slot is busy (inference_mtx_ held).
     void _run_episode() {
-        const int cap = static_cast<int>(llama_n_batch(ctx_));
+        // One step = one micro-batch: llama_decode splits anything larger into
+        // n_ubatch pieces, and a hidden-state reading is taken per piece, so
+        // its rows would no longer line up with the batch (995m.1).
+        const int cap = static_cast<int>(std::min(llama_n_batch(ctx_), llama_n_ubatch(ctx_)));
         llama_batch batch = llama_batch_init(cap, 0, 1);
         std::vector<std::shared_ptr<SlotReq>> active;
         struct Out { std::shared_ptr<SlotReq> r; int row; };

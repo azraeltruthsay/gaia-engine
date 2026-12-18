@@ -115,29 +115,25 @@ static inline int _parse_layer_from_name(const char* name) {
 static bool gaia_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
     auto* state = reinterpret_cast<HiddenStateCaptureState*>(user_data);
 
-    // Fast exit: if capture is not active, don't request any tensor data.
-    // Returning false for ask=true means "I don't need this tensor's data synced."
-    // The computation still happens — we just skip the host-memory sync.
-    if (!state->active.load(std::memory_order_relaxed)) return false;
-    if (state->capture_layers.empty()) return false;
-
-    // Parse tensor name — reject non-block-output tensors immediately
-    int layer = _parse_layer_from_name(t->name);
-    if (layer < 0) return false;
-
-    // Check if this layer is in the capture set
-    bool should_capture = false;
-    for (int cl : state->capture_layers) {
-        if (cl == layer) {
-            should_capture = true;
-            break;
+    // The two calls mean different things (ggml_backend_sched_compute_splits):
+    //   ask=true:  return whether we want this tensor's data (false = skip it).
+    //   ask=false: return whether to CONTINUE computing the graph. false cancels
+    //              the rest of the graph: the remaining layers never run and the
+    //              logits and KV are garbage. So after ask, every skip returns true.
+    // (995m.1: a batched capture returned false on a row-count mismatch and
+    // turned every request in the batch to noise.)
+    bool want = state->active.load(std::memory_order_relaxed) && !state->capture_layers.empty();
+    int layer = want ? _parse_layer_from_name(t->name) : -1;
+    if (layer < 0) want = false;
+    if (want) {
+        bool in_set = false;
+        for (int cl : state->capture_layers) {
+            if (cl == layer) { in_set = true; break; }
         }
+        want = in_set;
     }
-    if (!should_capture) return false;
-
-    // ask=true: scheduler asking if we want this tensor's data synced to host.
-    // Return true only for tensors we actually want to capture.
-    if (ask) return true;
+    if (ask) return want;
+    if (!want) return true;
 
     // Tensor shape in ggml (column-major): [n_embd, n_tokens, 1, 1]
     //   ne[0] = n_embd (embedding dimension)
@@ -145,7 +141,7 @@ static bool gaia_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
     //   nb[1] = byte stride between tokens (= n_embd * element_size for packed)
     int64_t n_embd = t->ne[0];
     int64_t n_tokens = t->ne[1];
-    if (n_embd <= 0 || n_tokens <= 0) return false;
+    if (n_embd <= 0 || n_tokens <= 0) return true;  // skip, never cancel
 
     // Last token by default; ALL positions when opted in (SAE atlas, xzi). Data
     // is token-major / n_embd-contiguous: [tok0 n_embd][tok1 n_embd]... so the
@@ -157,7 +153,9 @@ static bool gaia_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
     const bool by_rows = !grab_all && !state->rows.empty();
     const bool rows_full = by_rows && n_tokens == state->batch_tokens;
     if (by_rows) {
-        if (!rows_full && n_tokens != static_cast<int64_t>(state->rows.size())) return false;
+        // A tensor that is neither the whole batch nor its output rows can't be
+        // placed: skip the reading, keep computing.
+        if (!rows_full && n_tokens != static_cast<int64_t>(state->rows.size())) return true;
         count_tok = static_cast<int64_t>(state->rows.size());
     }
     auto row_at = [&](int64_t k) -> int64_t {
@@ -211,8 +209,8 @@ static bool gaia_cb_eval(struct ggml_tensor* t, bool ask, void* user_data) {
         }
     } else {
         // Unsupported type (e.g., Q8_0 activations — shouldn't happen for l_out)
-        // Dequant is complex; skip and log
-        return false;
+        // Dequant is complex; skip it (true: keep computing the graph)
+        return true;
     }
 
     {

@@ -36,6 +36,8 @@ def _mgr(tmp_path):
     m._op_lock = threading.RLock()
     m._loading = None
     m._adapter_paths = {}
+    m._adapter_scales = {}
+    m._lock = threading.Lock()
     return m, str(adir)
 
 
@@ -118,3 +120,55 @@ def test_status_names_the_active_adapter(tmp_path):
     _post(m, cpp, "/adapter/set", {"name": "core_thinking_v1"})
     status, out = m._proxy_cpp("GET", "/adapter/status", b"", cpp)[0], json.loads(m._proxy_cpp("GET", "/adapter/status", b"", cpp)[2])
     assert status == 200 and out["active"] == "core_thinking_v1"
+
+
+# ── 995m.3: a request names its adapter; others on another one wait ──────
+class GenCpp(FakeCpp):
+    """Answers with the adapter it generated on; `hold` keeps it running."""
+    def __init__(self):
+        super().__init__()
+        self.hold = threading.Event()
+        self.hold.set()
+        self.started = threading.Event()
+
+    def generate_json(self, messages, *a, **k):
+        self.started.set()
+        on = self._lora_path
+        self.hold.wait(5)
+        assert self._lora_path == on, "the adapter changed under a running request"
+        return {"choices": [{"message": {"content": str(on)}}]}
+
+
+def _chat(m, cpp, **extra):
+    status, out = _post(m, cpp, "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], **extra})
+    return status, (out["choices"][0]["message"]["content"] if status == 200 else out)
+
+
+def test_a_request_runs_on_the_adapter_it_names(tmp_path):
+    m, adir = _mgr(tmp_path)
+    m._remember_adapter(json.dumps({"name": "core_thinking_v1", "path": adir}).encode())
+    cpp = GenCpp()
+    assert _chat(m, cpp, adapter="core_thinking_v1")[1].endswith("adapter.gguf")
+    assert _chat(m, cpp, adapter=None)[1] == "None"            # the base model
+    assert _chat(m, cpp)[1] == "None"                          # names none: whatever is set
+    status, out = _chat(m, cpp, adapter="never_loaded")
+    assert status == 404 and "never_loaded" in out["error"]
+
+
+def test_a_switch_waits_for_the_request_running_on_the_old_adapter(tmp_path):
+    m, adir = _mgr(tmp_path)
+    m._remember_adapter(json.dumps({"name": "core_thinking_v1", "path": adir}).encode())
+    cpp = GenCpp()
+    cpp.hold.clear()
+    got = {}
+    t = threading.Thread(target=lambda: got.update(r=_chat(m, cpp, adapter="core_thinking_v1")))
+    t.start()
+    cpp.started.wait(5)
+    s = threading.Thread(target=lambda: got.update(s=_post(m, cpp, "/adapter/set", {"name": None})))
+    s.start()
+    s.join(0.3)
+    assert s.is_alive(), "/adapter/set didn't wait for the running request"
+    cpp.hold.set()
+    t.join(5); s.join(5)
+    assert got["r"][1].endswith("adapter.gguf")                # answered on its own adapter
+    assert got["s"][0] == 200 and cpp._lora_path is None

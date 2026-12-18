@@ -23,6 +23,7 @@ Architecture:
     └─────────────────────────────────────┘
 """
 
+import contextlib
 import json
 import logging
 import os
@@ -211,6 +212,7 @@ class EngineManager:
         # after that, so after a gear shift swaps the backend the new one must
         # be able to load the adapter by name itself.
         self._adapter_paths: dict = {}
+        self._adapter_scales: dict = {}   # adapter file -> scale it was loaded at (995m.3)
 
     def start_worker(self, model_path: str, device: str = "cuda",
                      compile_mode: str = "reduce-overhead",
@@ -1169,6 +1171,39 @@ class EngineManager:
             return os.path.join(path, "adapter.gguf")
         return path or ""
 
+    # ── adapters, per request (995m.3) ────────────────────────────────────
+    def _adapter_gate(self, cpp):
+        """The adapter gate of this backend; a newly loaded backend gets its own."""
+        from gaia_engine.adapter_gate import AdapterGate
+        with self._lock:
+            if getattr(self, "_gate_cpp", None) is not cpp:
+                self._gate_cpp = cpp
+                self._gate = AdapterGate(cpp._lora_path or None,
+                                         lambda want: self._cpp_switch(cpp, want))
+            return self._gate
+
+    def _cpp_switch(self, cpp, gguf) -> None:
+        """One active adapter on gaia_cpp: replace, don't stack. None: the base model."""
+        if cpp._lora_path:
+            cpp.unload_adapter()
+        if gguf and not cpp.load_adapter(gguf, self._adapter_scales.get(gguf, 1.0)):
+            raise RuntimeError(f"failed to load {gguf}")
+
+    def _request_adapter(self, req_data: dict):
+        """What a request asks for: KEEP when it names no adapter (whatever is
+        set), None for the base model, else the adapter's GGUF. LookupError for
+        a name this engine hasn't loaded."""
+        from gaia_engine.adapter_gate import KEEP
+        if "adapter" not in req_data:
+            return KEEP
+        name = req_data["adapter"]
+        if not name:
+            return None
+        gguf = self._cpp_adapter_file(self._adapter_paths.get(name, ""))
+        if not gguf or not os.path.isfile(gguf):
+            raise LookupError(f"adapter '{name}' has no adapter.gguf known to this engine")
+        return gguf
+
     def _proxy_cpp(self, method: str, path: str, body: bytes, cpp) -> tuple:
         """Handle a request via the gaia_cpp in-process backend (non-streaming)."""
         ct = {"Content-Type": "application/json"}
@@ -1202,14 +1237,17 @@ class EngineManager:
             # ifzh: raw prompt completions (Neural Handoff replay, VLLMRemote).
             try:
                 req_data = json.loads(body)
-                result = cpp.complete_json(
-                    str(req_data.get("prompt", "")),
-                    int(req_data.get("max_tokens", 512)),
-                    float(req_data.get("temperature", 0.7)),
-                    float(req_data.get("top_p", 0.9)),
-                    repetition_penalty=_repetition_penalty(req_data),
-                )
+                with self._adapter_gate(cpp).use(self._request_adapter(req_data)):
+                    result = cpp.complete_json(
+                        str(req_data.get("prompt", "")),
+                        int(req_data.get("max_tokens", 512)),
+                        float(req_data.get("temperature", 0.7)),
+                        float(req_data.get("top_p", 0.9)),
+                        repetition_penalty=_repetition_penalty(req_data),
+                    )
                 return (200, ct, json.dumps(result).encode())
+            except LookupError as e:
+                return (404, ct, json.dumps({"error": str(e)}).encode())
             except Exception as e:
                 logger.error("cpp completion error: %s", e)
                 return (500, ct, json.dumps({"error": str(e)}).encode())
@@ -1230,15 +1268,16 @@ class EngineManager:
                     cpp.continuity_request(bool(req_data.get("continuity")))
                 try:
                     from gaia_engine.thinking import native_thinking, thinking_budget, thinking_close_text
-                    result = cpp.generate_json(
-                        messages, max_tokens, temperature, top_p,
-                        enable_thinking=enable_thinking,
-                        repetition_penalty=_repetition_penalty(req_data),
-                        session_id=req_data.get("session_id", ""),
-                        native_thinking=native_thinking(req_data),
-                        thinking_budget=thinking_budget(req_data),
-                        thinking_close_text=thinking_close_text(req_data),
-                    )
+                    with self._adapter_gate(cpp).use(self._request_adapter(req_data)):
+                        result = cpp.generate_json(
+                            messages, max_tokens, temperature, top_p,
+                            enable_thinking=enable_thinking,
+                            repetition_penalty=_repetition_penalty(req_data),
+                            session_id=req_data.get("session_id", ""),
+                            native_thinking=native_thinking(req_data),
+                            thinking_budget=thinking_budget(req_data),
+                            thinking_close_text=thinking_close_text(req_data),
+                        )
                 finally:
                     if hasattr(cpp, "continuity_request"):
                         cpp.continuity_request(False)
@@ -1253,6 +1292,8 @@ class EngineManager:
                     except (KeyError, IndexError, TypeError):
                         logger.debug("cpp result had no message to apply stop to")
                 return (200, ct, json.dumps(result).encode())
+            except LookupError as e:
+                return (404, ct, json.dumps({"error": str(e)}).encode())
             except Exception as e:
                 return (500, ct, json.dumps({"error": str(e)}).encode())
 
@@ -1328,10 +1369,14 @@ class EngineManager:
                     return (400, ct, json.dumps({"ok": False, "error": "adapter_path or path required"}).encode())
 
                 name = req_data.get("name", _os.path.basename(_os.path.dirname(adapter_path)))
-                # One active adapter on gaia_cpp: replace, don't stack.
-                if cpp._lora_path and cpp._lora_path != adapter_path:
-                    cpp.unload_adapter()
-                ok = cpp._lora_path == adapter_path or cpp.load_adapter(adapter_path, scale)
+                # One active adapter on gaia_cpp: replace, don't stack. Through
+                # the gate, so it waits for requests on the old one (995m.3).
+                self._adapter_scales[adapter_path] = scale
+                try:
+                    self._adapter_gate(cpp).set(adapter_path)
+                    ok = True
+                except RuntimeError:
+                    ok = False
                 return (200, ct, json.dumps({
                     "ok": ok, "adapter": name, "adapter_path": adapter_path,
                     "scale": scale, "vram_mb": 0,
@@ -1341,7 +1386,7 @@ class EngineManager:
                 return (500, ct, json.dumps({"ok": False, "error": str(e)}).encode())
 
         if path == "/adapter/unload" and method == "POST":
-            cpp.unload_adapter()
+            self._adapter_gate(cpp).set(None)
             return (200, ct, json.dumps({"ok": True}).encode())
 
         if path == "/adapter/set" and method == "POST" and body:
@@ -1349,21 +1394,19 @@ class EngineManager:
             # adapter's GGUF in place of the current one. (This used to answer
             # ok without doing either, so base-model requests kept whatever
             # LoRA had been loaded, and named ones never got theirs.)
+            # Through the gate (995m.3): waits for requests on the old one, and
+            # only changes what requests that name no adapter get.
             name = json.loads(body).get("name")
+            try:
+                want = self._request_adapter({"adapter": name})
+            except LookupError as e:
+                return (404, ct, json.dumps({"ok": False, "error": str(e)}).encode())
+            try:
+                self._adapter_gate(cpp).set(want)
+            except RuntimeError as e:
+                return (500, ct, json.dumps({"ok": False, "error": str(e)}).encode())
             if not name:
-                if cpp._lora_path:
-                    cpp.unload_adapter()
                 return (200, ct, json.dumps({"ok": True, "active": None}).encode())
-            gguf = self._cpp_adapter_file(self._adapter_paths.get(name, ""))
-            if not gguf or not os.path.isfile(gguf):
-                return (404, ct, json.dumps({
-                    "ok": False, "error": f"adapter '{name}' has no adapter.gguf known to this engine",
-                }).encode())
-            if cpp._lora_path != gguf:
-                if cpp._lora_path:
-                    cpp.unload_adapter()
-                if not cpp.load_adapter(gguf, 1.0):
-                    return (500, ct, json.dumps({"ok": False, "error": f"failed to load {gguf}"}).encode())
             return (200, ct, json.dumps({"ok": True, "active": name, "loaded": [name]}).encode())
 
         if path == "/adapter/status" and method in ("GET", "POST"):
@@ -1665,12 +1708,27 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
         if not acquired:
             self._json({"error": "inference queue full"}, 429)
             return
+        # The adapter it names (995m.3), before the stream starts: waiting for
+        # requests on another adapter isn't a stalled stream.
+        adapter = contextlib.ExitStack()
+        try:
+            req_data = json.loads(body) if body else {}
+            adapter.enter_context(self.manager._adapter_gate(cpp).use(self.manager._request_adapter(req_data)))
+        except (LookupError, ValueError, RuntimeError) as e:
+            gate.release()
+            self._json({"error": str(e)}, 404 if isinstance(e, LookupError) else
+                       400 if isinstance(e, ValueError) else 500)
+            return
+        if self.manager._draining:   # a gear shift began while it waited
+            adapter.close()
+            gate.release()
+            self._json({"error": "engine draining", "retry_after_ms": 500}, 503)
+            return
         with self.manager._lock:
             self.manager._active_inference_count += 1
 
         sid = self.manager.stream_begin()
         try:
-            req_data = json.loads(body) if body else {}
             messages = req_data.get("messages", [])
             max_tokens = int(req_data.get("max_tokens", 512))
             temperature = float(req_data.get("temperature", 0.7))
@@ -1721,6 +1779,7 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
                 pass
         finally:
             self.manager.stream_end(sid)
+            adapter.close()
             gate.release()
             with self.manager._lock:
                 self.manager._active_inference_count -= 1

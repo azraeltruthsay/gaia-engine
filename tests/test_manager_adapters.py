@@ -172,3 +172,14 @@ def test_a_switch_waits_for_the_request_running_on_the_old_adapter(tmp_path):
     t.join(5); s.join(5)
     assert got["r"][1].endswith("adapter.gguf")                # answered on its own adapter
     assert got["s"][0] == 200 and cpp._lora_path is None
+
+
+def test_the_torch_worker_gets_the_named_adapter_set_before_the_request(tmp_path):
+    m, _ = _mgr(tmp_path)
+    sets = []
+    m._set_adapter_on_worker = lambda headers, body: sets.append(json.loads(body)["name"])
+    m._worker_adapter_for(json.dumps({"messages": [], "adapter": "core_thinking_v1"}).encode())
+    m._worker_adapter_for(json.dumps({"messages": [], "adapter": None}).encode())
+    m._worker_adapter_for(json.dumps({"messages": []}).encode())       # names none: left alone
+    m._worker_adapter_for(b"not json")
+    assert sets == ["core_thinking_v1", None]

@@ -694,6 +694,7 @@ class EngineManager:
                         json.dumps({"error": "inference queue full — try again shortly"}).encode())
             with self._lock:
                 self._active_inference_count += 1
+            self._worker_adapter_for(body)
 
         url = f"http://127.0.0.1:{port}{path}"
 
@@ -1163,6 +1164,21 @@ class EngineManager:
             self.proxy_to_worker("POST", "/adapter/load", {"Content-Type": "application/json"}, load, direct=True)
             status, resp_headers, resp = self.proxy_to_worker("POST", "/adapter/set", headers, body, direct=True)
         return status, resp_headers, resp
+
+    def _worker_adapter_for(self, body: bytes) -> None:
+        """The torch worker (rollback path) serves one request at a time, so a
+        request that names an adapter (995m.3) gets it set just before it runs.
+        Called with the inference semaphore held."""
+        try:
+            req = json.loads(body) if body else {}
+        except ValueError:
+            return
+        if isinstance(req, dict) and "adapter" in req:
+            try:   # never raises: the caller holds the semaphore
+                self._set_adapter_on_worker({"Content-Type": "application/json"},
+                                            json.dumps({"name": req["adapter"] or None}).encode())
+            except Exception as e:  # noqa: BLE001
+                logger.warning("setting adapter %r on the worker failed: %s", req["adapter"], e)
 
     @staticmethod
     def _cpp_adapter_file(path: str) -> str:
@@ -1642,6 +1658,7 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             return
         with self.manager._lock:
             self.manager._active_inference_count += 1
+        self.manager._worker_adapter_for(body)
 
         sid, conn = self.manager.stream_begin(), None
         try:

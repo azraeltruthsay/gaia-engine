@@ -115,7 +115,7 @@ def _child_main(address: str, authkey: bytes, factory: str, kwargs: dict, ready_
 def _child_getattr(adapter, name: str):
     if name == "vram_mb":
         return int(adapter._backend.vram_mb())
-    if name not in ("_lora_path", "model_path", "tier", "capture_layers", "prompt_format"):
+    if name not in ("_lora_path", "model_path", "tier", "capture_layers", "prompt_format", "slots"):
         raise AttributeError(name)
     return getattr(adapter, name)
 
@@ -177,6 +177,13 @@ class CppProcessBackend:
         finally:
             ready.close()
         self._vram_mb = int(self._getattr("vram_mb"))
+        # 995m.3: the child decodes this many requests together; the manager's
+        # streaming route lets that many in (each call is its own connection).
+        try:
+            self.slots = max(1, int(self._getattr("slots")))
+        except Exception:  # a child adapter from before slots
+            self.slots = 1
+        self.stream_gate = threading.BoundedSemaphore(self.slots) if self.slots > 1 else None
         self._backend = _BackendShim(self)
         logger.info("gaia_cpp loaded in child pid %s (%d MB GPU): %s",
                     self._proc.pid, self._vram_mb, self.model_path)

@@ -1658,7 +1658,10 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             self._json(refusal[1], refusal[0])
             return
 
-        acquired = self.manager._inference_semaphore.acquire(timeout=120)
+        # 995m.3: a gaia_cpp backend with slots streams that many at once
+        # (its scheduler decodes them together); otherwise one at a time.
+        gate = getattr(cpp, "stream_gate", None) or self.manager._inference_semaphore
+        acquired = gate.acquire(timeout=120)
         if not acquired:
             self._json({"error": "inference queue full"}, 429)
             return
@@ -1718,7 +1721,7 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
                 pass
         finally:
             self.manager.stream_end(sid)
-            self.manager._inference_semaphore.release()
+            gate.release()
             with self.manager._lock:
                 self.manager._active_inference_count -= 1
                 if self.manager._draining and self.manager._active_inference_count == 0:

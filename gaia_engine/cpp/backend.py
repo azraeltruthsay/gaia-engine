@@ -204,6 +204,8 @@ class GaiaCppBackendAdapter:
                     logger.warning("gaia_cpp: GAIA_CPP_KV_TYPE=%s ignored (extension predates it)", kv_type)
                 args.pop()
         self.slots = (self._backend.n_slots() if hasattr(self._backend, "n_slots") else 1)
+        # The manager's streaming route lets this many in at once (995m.3).
+        self.stream_gate = threading.BoundedSemaphore(self.slots) if self.slots > 1 else None
         if self.slots > 1:
             logger.info("gaia_cpp: %d slots: requests are decoded together", self.slots)
         if hasattr(self._backend, "kv_type"):

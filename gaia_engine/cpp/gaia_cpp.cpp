@@ -689,6 +689,7 @@ public:
         }
         toks.resize(n_tok);
         kv_tokens_ = toks;
+        kv_prefilled_ = 0;   // reused through its pinned snapshot, if at all
         _take_snapshot(/*pinned=*/true);
         return static_cast<int>(n_tok);
     }
@@ -1411,6 +1412,7 @@ private:
 
     bool prefix_reuse_ = true;
     size_t reuse_align_ = 0;   // r9rd: see the constructor
+    size_t kv_prefilled_ = 0;  // r9rd: leading kv_tokens_ read as prompt
     int snapshot_slots_ = 2;
     std::vector<llama_token> kv_tokens_;  // tokens currently in seq 0's KV
     std::vector<KvSnapshot> snapshots_;
@@ -1490,16 +1492,23 @@ private:
             }
         }
 
+        // Only what was read as prompt (r9rd): the live cache's generated
+        // tokens were computed one at a time and differ from a fresh read.
+        // A snapshot is taken right after a prompt read.
+        if (!restored) reuse = std::min({reuse, kv_prefilled_, kv_tokens_.size()});
         // The last prompt token is always evaluated: its logits pick the
         // first reply token, and logits aren't part of the cache. (MTP keeps
         // one more: its drafter needs the target's hidden state for the token
         // before the last, which isn't cached either.)
         if (reuse + n_tail > prompt.size()) reuse = prompt.size() - n_tail;
+        // ...and from a whole step, so the rest is read as a fresh read is.
+        if (reuse_align_) reuse -= reuse % reuse_align_;
         if (reuse < kv_tokens_.size() && !llama_memory_seq_rm(mem, 0, static_cast<llama_pos>(reuse), -1)) {
             llama_memory_clear(mem, true);  // partial removal unsupported: start over
             reuse = 0;
         }
         kv_tokens_.resize(reuse);
+        kv_prefilled_ = reuse;
         return reuse;
     }
 
@@ -1619,6 +1628,7 @@ private:
             throw std::runtime_error("llama_decode failed on prompt (ret=" + std::to_string(ret) + ")");
         }
         kv_tokens_ = prompt_tokens;
+        kv_prefilled_ = prompt_tokens.size();
         result.reused_tokens = static_cast<int>(reuse);
         result.evaluated_tokens = static_cast<int>(prompt_tokens.size() - reuse);
         result.snapshot_restored = restored;
@@ -1755,6 +1765,7 @@ private:
 
         llama_tokens prompt_tgt(prompt_tokens.begin(), prompt_tokens.begin() + n_head);
         kv_tokens_ = prompt_tgt;
+        kv_prefilled_ = prompt_tgt.size();
         result.reused_tokens = static_cast<int>(reuse);
         result.evaluated_tokens = static_cast<int>(n_head - reuse) + 1;  // + the last token, read in step 1
         result.snapshot_restored = restored;

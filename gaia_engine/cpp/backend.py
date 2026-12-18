@@ -184,8 +184,10 @@ class GaiaCppBackendAdapter:
                    or os.environ.get("GAIA_CPP_KV_TYPE", "f16") or "f16")
         # 995m.1: GAIA_CPP_SLOTS requests decoded together (1 = one at a time,
         # today's path). Each slot gets the full n_ctx in a shared cache.
+        # GAIA_CPP_SLOTS_GPU applies when layers are on the GPU, like the KV type.
         try:
-            slots = max(1, int(os.environ.get("GAIA_CPP_SLOTS", "1") or 1))
+            slots = max(1, int(((os.environ.get("GAIA_CPP_SLOTS_GPU") if n_gpu_layers else None)
+                                or os.environ.get("GAIA_CPP_SLOTS", "1")) or 1))
         except ValueError:
             slots = 1
         args = [model_path, n_gpu_layers, [], n_ctx, n_threads, n_threads_batch, kv_type]

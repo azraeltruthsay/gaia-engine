@@ -61,6 +61,7 @@
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <chrono>
 #include <unordered_map>
 #include <vector>
 
@@ -432,6 +433,9 @@ public:
         cparams.n_threads = llama_n_threads(ctx_);
         cparams.n_threads_batch = llama_n_threads_batch(ctx_);
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        // It works on the target's sequences: as many, laid out alike (995m.8).
+        cparams.n_seq_max = llama_n_seq_max(ctx_);
+        cparams.kv_unified = n_slots_ > 1;
         cparams.ctx_other = ctx_;
         cparams.n_rs_seq = 0;
         if (n_gpu_layers_ == 0) gaia_cpu_only(cparams);
@@ -451,7 +455,9 @@ public:
         sp.draft.n_max = std::max(1, n_max);
         sp.draft.ctx_tgt = ctx_;
         sp.draft.ctx_dft = mtp_ctx_;
-        spec_ = common_speculative_init(sp, 1);
+        // A sequence per slot (+ the run-alone path's 0): drafts for every
+        // generating slot come from one call (995m.8).
+        spec_ = common_speculative_init(sp, static_cast<uint32_t>(n_slots_ + 1));
         if (!spec_) { _free_mtp(); _invalidate_kv(); return "speculative driver failed to start"; }
 
         mtp_n_max_ = sp.draft.n_max;
@@ -691,6 +697,12 @@ public:
             d["slot_cached_tokens"] = sl;
             d["batched_steps"] = stat_batched_steps_;
             d["batched_rows"] = stat_batched_rows_;
+            // Where a scheduler step's time goes, ms in all: MTP drafting, the
+            // target's decode, the drafter's update from the batch (995m.8).
+            d["sched_draft_ms"] = stat_sched_us_[0] / 1000;
+            d["sched_decode_ms"] = stat_sched_us_[1] / 1000;
+            d["sched_spec_process_ms"] = stat_sched_us_[2] / 1000;
+            d["sched_cache_full"] = stat_sched_full_;
         }
         d["snapshot_slots"] = snapshot_slots_;
         d["snapshot_min_tokens"] = static_cast<long long>(min_snapshot_tokens_);
@@ -911,6 +923,7 @@ private:
         llama_sampler* smpl = nullptr;
         std::string text;
         std::unordered_map<int, std::vector<float>> hidden;
+        std::vector<llama_token> draft;   // this step's MTP draft (995m.8)
     };
     struct Slot {
         std::vector<llama_token> kv;   // tokens in this sequence's KV
@@ -948,6 +961,8 @@ private:
     std::atomic<int> exclusive_waiting_{0};
     std::thread sched_thread_;
     long long stat_batched_steps_ = 0, stat_batched_rows_ = 0;
+    long long stat_sched_us_[3] = {0, 0, 0};  // draft, decode, spec process (995m.8)
+    long long stat_sched_full_ = 0;           // steps that found the cache full
     static constexpr int kPrefillChunk = 512;  // prompt tokens per step while others generate
 
     // Forget what the slots' sequences hold (call with inference_mtx_ held).
@@ -966,14 +981,19 @@ private:
         return pending_.empty() && n_active_ == 0;
     }
 
-    // Whether a plain request goes to the scheduler. Core's MTP draft is
-    // faster for a request on its own, so it keeps the run-alone path while
-    // nothing else is waiting or running; a full-prompt capture always does.
+    // Whether a plain request goes to the scheduler: with slots, all of them
+    // (the scheduler drafts per slot when MTP is on, 995m.8: before, an MTP
+    // request ran alone while the scheduler was idle, which it stayed while
+    // that request drafted, so every later one ran alone too, in turn). A
+    // full-prompt capture always runs alone.
     bool _batched(bool capture_hidden) {
         if (n_slots_ <= 1) return false;
         if (capture_hidden && capture_state_.all_tokens.load(std::memory_order_acquire)) return false;
-        if (spec_ && _sched_idle()) return false;
-        return true;
+        // GAIA_CPP_MTP_ALONE=1: the old rule (a drafting request runs alone
+        // while the scheduler is idle), kept to compare and as a fallback.
+        static const bool mtp_alone = [] { const char* v = std::getenv("GAIA_CPP_MTP_ALONE"); return v && *v == '1'; }();
+        if (spec_ && mtp_alone && _sched_idle()) return false;
+        return true;   // 995m.8: the scheduler drafts too, so MTP requests batch
     }
 
     GenerateResult _generate_batched(
@@ -1119,30 +1139,59 @@ private:
     }
 
     // Decode steps until no slot is busy (inference_mtx_ held).
+    // With an MTP draft (spec_, 995m.8) every generating slot proposes up to
+    // n_max tokens a step, all slots drafted in one call; the step feeds each
+    // slot's last token plus its draft, and the slot keeps the target's own
+    // samples while they match its draft (as _generate_mtp does, per slot).
     void _run_episode() {
         // One step = one micro-batch: llama_decode splits anything larger into
         // n_ubatch pieces, and a hidden-state reading is taken per piece, so
         // its rows would no longer line up with the batch (995m.1).
         const int cap = static_cast<int>(std::min(llama_n_batch(ctx_), llama_n_ubatch(ctx_)));
-        llama_batch batch = llama_batch_init(cap, 0, 1);
+        common_batch batch(ctx_);
+        llama_memory_t mem = llama_get_memory(ctx_);
         std::vector<std::shared_ptr<SlotReq>> active;
-        struct Out { std::shared_ptr<SlotReq> r; int row; };
+        struct Out { std::shared_ptr<SlotReq> r; int row; };   // row: its first logits row
         struct Fed { std::shared_ptr<SlotReq> r; int n; bool tok; };  // n prompt tokens, or the sampled token
 
         for (;;) {
             _admit(active);
             if (active.empty()) break;
 
-            batch.n_tokens = 0;
+            // Drafts first, for every generating slot at once.
+            if (spec_) {
+                bool drafting = false;
+                for (auto& r : active) {
+                    r->draft.clear();
+                    if (!r->sampling || r->last) continue;
+                    const int n_max = std::min(mtp_n_max_, r->max_tokens - r->n_gen - 1);
+                    if (n_max <= 0) continue;
+                    Slot& sl = slots_[static_cast<size_t>(r->slot)];
+                    common_speculative_get_draft_params(spec_, r->slot + 1) = {
+                        /* .drafting = */ true,
+                        /* .n_max    = */ n_max,
+                        /* .pos0     = */ static_cast<llama_pos>(sl.kv.size()),
+                        /* .id_last  = */ r->next,
+                        /* .prompt   = */ &sl.kv,
+                        /* .result   = */ &r->draft,
+                    };
+                    drafting = true;
+                }
+                if (drafting) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    common_speculative_draft(spec_);
+                    stat_sched_us_[0] += std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - t0).count();
+                }
+            }
+
+            batch.clear();
             std::vector<Out> outs;
             std::vector<Fed> fed;
+            std::vector<int> out_rows;   // every logits row, in batch order: the reading rows
             auto add = [&](llama_token t, llama_pos pos, llama_seq_id seq, bool logits) {
-                const int i = batch.n_tokens++;
-                batch.token[i] = t;
-                batch.pos[i] = pos;
-                batch.n_seq_id[i] = 1;
-                batch.seq_id[i][0] = seq;
-                batch.logits[i] = logits;
+                const int i = batch.add(t, pos, seq, logits);
+                if (logits) out_rows.push_back(i);
                 return i;
             };
             bool any_sampling = false;
@@ -1150,18 +1199,21 @@ private:
                 if (!r->sampling) continue;
                 any_sampling = true;
                 Slot& sl = slots_[static_cast<size_t>(r->slot)];
-                int row = add(r->next, static_cast<llama_pos>(sl.kv.size()), r->slot + 1, true);
+                const llama_pos p0 = static_cast<llama_pos>(sl.kv.size());
+                int row = add(r->next, p0, r->slot + 1, true);
+                for (size_t i = 0; i < r->draft.size(); ++i)
+                    add(r->draft[i], p0 + 1 + static_cast<llama_pos>(i), r->slot + 1, true);
                 outs.push_back({r, row});
                 fed.push_back({r, 1, true});
             }
             // Prompts: a chunk per step while others generate (they shouldn't
             // stall behind a long read), the whole room when none do.
-            int budget = any_sampling ? kPrefillChunk : cap - batch.n_tokens;
+            int budget = any_sampling ? kPrefillChunk : cap - batch.size();
             for (auto& r : active) {
                 if (r->sampling || budget <= 0) continue;
                 Slot& sl = slots_[static_cast<size_t>(r->slot)];
                 const int left = static_cast<int>(r->prompt.size() - r->fed);
-                const int n = std::min(left, std::min(budget, cap - batch.n_tokens));
+                const int n = std::min(left, std::min(budget, cap - batch.size()));
                 if (n <= 0) continue;
                 int last_row = -1;
                 for (int k = 0; k < n; ++k) {
@@ -1173,30 +1225,37 @@ private:
                 fed.push_back({r, n, false});
                 budget -= n;
             }
-            if (batch.n_tokens == 0) break;  // nothing fits: shouldn't happen
+            if (batch.size() == 0) break;  // nothing fits: shouldn't happen
 
             bool capture = false;
             for (auto& o : outs) capture = capture || o.r->capture;
             if (capture) {
                 capture_state_.reset_captures();
-                capture_state_.rows.clear();
-                for (auto& o : outs) capture_state_.rows.push_back(o.row);
-                capture_state_.batch_tokens = batch.n_tokens;
+                capture_state_.rows.assign(out_rows.begin(), out_rows.end());
+                capture_state_.batch_tokens = batch.size();
                 capture_state_.active.store(true, std::memory_order_release);
             }
-            int ret = llama_decode(ctx_, batch);
-            if (ret == 1 && _make_room()) ret = llama_decode(ctx_, batch);
+            const auto t_dec = std::chrono::steady_clock::now();
+            int ret = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (ret == 1) ++stat_sched_full_;
+            if (ret == 1 && _make_room()) ret = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            const auto t_proc = std::chrono::steady_clock::now();
+            stat_sched_us_[1] += std::chrono::duration_cast<std::chrono::microseconds>(t_proc - t_dec).count();
             if (capture) {
                 capture_state_.active.store(false, std::memory_order_release);
                 capture_state_.rows.clear();
                 capture_state_.batch_tokens = 0;
             }
+            // The drafter keeps its own state from every target batch.
+            if (ret == 0 && spec_ && !common_speculative_process(spec_, batch)) ret = -1;
+            stat_sched_us_[2] += std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_proc).count();
             if (ret != 0) {
                 // Full (or failed): stop these requests with what they have,
                 // as the single path does, and don't trust their caches.
                 for (auto& r : active) {
                     Slot& sl = slots_[static_cast<size_t>(r->slot)];
-                    llama_memory_seq_rm(llama_get_memory(ctx_), r->slot + 1, -1, -1);
+                    llama_memory_seq_rm(mem, r->slot + 1, -1, -1);
                     sl.kv.clear();
                     _finish(r);
                 }
@@ -1204,9 +1263,9 @@ private:
                 continue;
             }
             ++stat_batched_steps_;
-            stat_batched_rows_ += batch.n_tokens;
+            stat_batched_rows_ += batch.size();
 
-            // What is now in each sequence's KV.
+            // What is now in each sequence's KV (accepted drafts: below).
             for (auto& f : fed) {
                 Slot& sl = slots_[static_cast<size_t>(f.r->slot)];
                 if (f.tok) {
@@ -1218,51 +1277,98 @@ private:
                 }
             }
 
-            // Each request's states at its row.
+            // The readings, one per logits row; each request keeps the row of
+            // the last token it wrote to its KV this step.
+            std::unordered_map<int, std::pair<size_t, std::vector<float>>> caps;
             if (capture) {
                 std::lock_guard<std::mutex> lk(capture_state_.mtx);
                 for (auto& [layer, c] : capture_state_.captures) {
                     if (c.n_embd <= 0) continue;
                     const size_t w = static_cast<size_t>(c.n_embd);
-                    if (c.data.size() != w * outs.size()) continue;
-                    for (size_t k = 0; k < outs.size(); ++k) {
-                        if (!outs[k].r->capture) continue;
-                        outs[k].r->hidden[layer].assign(c.data.begin() + static_cast<long>(k * w),
-                                                        c.data.begin() + static_cast<long>((k + 1) * w));
-                    }
+                    if (c.data.size() != w * out_rows.size()) continue;
+                    caps[layer] = {w, std::move(c.data)};
                 }
             }
+            auto keep_reading = [&](const std::shared_ptr<SlotReq>& r, int row) {
+                if (!r->capture || caps.empty()) return;
+                auto it = std::lower_bound(out_rows.begin(), out_rows.end(), row);
+                if (it == out_rows.end() || *it != row) return;
+                const size_t k = static_cast<size_t>(it - out_rows.begin());
+                for (auto& [layer, wd] : caps) {
+                    const size_t w = wd.first;
+                    r->hidden[layer].assign(wd.second.begin() + static_cast<long>(k * w),
+                                            wd.second.begin() + static_cast<long>((k + 1) * w));
+                }
+            };
 
             // Sample each request that has logits this step.
             std::vector<std::shared_ptr<SlotReq>> finished;
             for (auto& o : outs) {
                 auto& r = o.r;
+                Slot& sl = slots_[static_cast<size_t>(r->slot)];
+                const llama_seq_id seq = r->slot + 1;
                 // The single path feeds every sampled token back, the last
                 // too: its readings (and its cache) end at the last token
                 // written. This step fed it; done.
-                if (r->last) { finished.push_back(r); continue; }
-                if (!r->sampling) {
+                if (r->last) { keep_reading(r, o.row); finished.push_back(r); continue; }
+                const bool first = !r->sampling;
+                if (first) {
+                    keep_reading(r, o.row);
                     r->sampling = true;
+                    if (spec_) common_speculative_begin(spec_, seq, sl.kv);
                     if (r->max_tokens <= 0) { finished.push_back(r); continue; }
                 }
-                llama_token tok = llama_sampler_sample(r->smpl, ctx_, o.row);
-                if (_ends_turn(tok)) { finished.push_back(r); continue; }
-                std::string piece = _token_to_piece(tok);
-                r->text += piece;
-                ++r->n_gen;
-                if (!piece.empty()) {
-                    { std::lock_guard<std::mutex> lk(r->m); r->pieces.push_back(piece); }
-                    r->cv.notify_all();
+                // The target samples each row itself; a draft token counts
+                // only while the target picked the same one.
+                const size_t m = r->draft.size();
+                std::vector<llama_token> ids;
+                for (size_t i = 0; i <= m; ++i) {
+                    llama_token tok = llama_sampler_sample(r->smpl, ctx_, o.row + static_cast<int>(i));
+                    ids.push_back(tok);
+                    if (i < m && tok != r->draft[i]) break;
                 }
-                r->next = tok;
-                if (r->n_gen >= r->max_tokens) r->last = true;
+                const size_t n_acc = ids.size() - 1;
+                if (spec_ && !first) {
+                    common_speculative_accept(spec_, seq, static_cast<uint16_t>(n_acc));
+                    r->result.draft_tokens += static_cast<int>(m);
+                    r->result.draft_accepted += static_cast<int>(n_acc);
+                    stat_drafted_ += static_cast<long long>(m);
+                    stat_accepted_ += static_cast<long long>(n_acc);
+                }
+                int read_row = o.row;   // the last token now in its KV
+                bool stop = false;
+                for (size_t k = 0; k < ids.size(); ++k) {
+                    const llama_token tok = ids[k];
+                    if (_ends_turn(tok)) { stop = true; break; }
+                    std::string piece = _token_to_piece(tok);
+                    r->text += piece;
+                    ++r->n_gen;
+                    if (!piece.empty()) {
+                        { std::lock_guard<std::mutex> lk(r->m); r->pieces.push_back(piece); }
+                        r->cv.notify_all();
+                    }
+                    if (k < n_acc) {            // an accepted draft: already decoded
+                        sl.kv.push_back(tok);
+                        read_row = o.row + 1 + static_cast<int>(k);
+                    } else {
+                        r->next = tok;          // fed next step
+                    }
+                    if (r->n_gen >= r->max_tokens) {
+                        if (k < n_acc) stop = true;   // in the KV already
+                        else r->last = true;
+                        break;
+                    }
+                }
+                // Rejected drafts (and any past the stop) leave the KV.
+                if (m > 0) llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(sl.kv.size()), -1);
+                if (!first) keep_reading(r, read_row);
+                if (stop) finished.push_back(r);
             }
             for (auto& r : finished) {
                 _finish(r);
                 active.erase(std::remove(active.begin(), active.end(), r), active.end());
             }
         }
-        llama_batch_free(batch);
     }
 
     HiddenStateCaptureState capture_state_;

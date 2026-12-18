@@ -1385,14 +1385,14 @@ class EngineManager:
                     return (400, ct, json.dumps({"ok": False, "error": "adapter_path or path required"}).encode())
 
                 name = req_data.get("name", _os.path.basename(_os.path.dirname(adapter_path)))
-                # One active adapter on gaia_cpp: replace, don't stack. Through
-                # the gate, so it waits for requests on the old one (995m.3).
-                self._adapter_scales[adapter_path] = scale
-                try:
-                    self._adapter_gate(cpp).set(adapter_path)
-                    ok = True
-                except RuntimeError:
-                    ok = False
+                # Load registers it; /adapter/set or a request naming it
+                # switches (995m.3), as on the torch worker. It used to switch
+                # here too, so a client loading an adapter for its own request
+                # left it on for everyone's requests that name none.
+                ok = _os.path.isfile(adapter_path)
+                if ok:
+                    self._adapter_paths[name] = adapter_path
+                    self._adapter_scales[adapter_path] = scale
                 return (200, ct, json.dumps({
                     "ok": ok, "adapter": name, "adapter_path": adapter_path,
                     "scale": scale, "vram_mb": 0,

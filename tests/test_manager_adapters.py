@@ -65,14 +65,21 @@ def test_set_unknown_adapter_is_an_error_not_a_silent_ok(tmp_path):
     assert status == 404 and out["ok"] is False
 
 
-def test_load_replaces_instead_of_stacking(tmp_path):
+def test_load_registers_and_set_switches_one_at_a_time(tmp_path):
+    """995m.3: load no longer switches (a client loading for its own request
+    left it on for everyone); set replaces instead of stacking."""
     m, adir = _mgr(tmp_path)
-    other = tmp_path / "other.gguf"
+    other = tmp_path / "other" / "adapter.gguf"
+    other.parent.mkdir()
     other.write_bytes(b"gguf")
     cpp = FakeCpp()
-    _post(m, cpp, "/adapter/load", {"name": "core_thinking_v1", "path": adir})
-    _post(m, cpp, "/adapter/load", {"adapter_path": str(other)})
+    assert _post(m, cpp, "/adapter/load", {"name": "core_thinking_v1", "path": adir})[1]["ok"]
+    assert _post(m, cpp, "/adapter/load", {"adapter_path": str(other)})[1]["ok"]
+    assert cpp._lora_path is None and cpp.loads == []
+    _post(m, cpp, "/adapter/set", {"name": "core_thinking_v1"})
+    _post(m, cpp, "/adapter/set", {"name": "other"})        # named from its directory
     assert cpp._lora_path == str(other) and len(cpp.loads) == 2
+    assert not _post(m, cpp, "/adapter/load", {"adapter_path": str(tmp_path / "missing.gguf")})[1]["ok"]
 
 
 def test_worker_set_loads_adapter_it_lacks(tmp_path):

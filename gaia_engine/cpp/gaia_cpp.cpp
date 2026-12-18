@@ -272,6 +272,16 @@ public:
             throw std::runtime_error("Failed to create llama context");
         }
         vram_main_ = n_gpu_layers != 0 ? gaia_gpu_delta(gpu_free0) : 0;
+        // r9rd: reused cache is cut back to a whole step from the start, so the
+        // rest of the prompt is read in the same steps as a fresh read and the
+        // answer is the same with or without reuse. Default: one step on the GPU
+        // (its few-token kernel rounds differently), off on the CPU, where
+        // re-reading up to a step costs seconds. GAIA_CPP_REUSE_ALIGN=N: N tokens.
+        {
+            const char* v = std::getenv("GAIA_CPP_REUSE_ALIGN");
+            reuse_align_ = v && *v ? static_cast<size_t>(std::max(0, std::atoi(v)))
+                         : n_gpu_layers != 0 ? std::min(llama_n_batch(ctx_), llama_n_ubatch(ctx_)) : 0;
+        }
         if (n_slots_ > 1) {
             slots_.resize(static_cast<size_t>(n_slots_));
             sched_thread_ = std::thread([this] { _sched_loop(); });
@@ -689,6 +699,7 @@ public:
         if (!lock.owns_lock()) { py::dict busy; busy["busy"] = true; return busy; }
         py::dict d;
         d["prefix_reuse"] = prefix_reuse_;
+        d["reuse_align"] = static_cast<int64_t>(reuse_align_);
         d["cached_tokens"] = static_cast<int>(kv_tokens_.size());
         d["slots"] = n_slots_;
         if (n_slots_ > 1) {
@@ -927,6 +938,7 @@ private:
     };
     struct Slot {
         std::vector<llama_token> kv;   // tokens in this sequence's KV
+        size_t prefilled = 0;          // how many of them were read as prompt (r9rd)
         bool busy = false;
     };
 
@@ -1099,13 +1111,17 @@ private:
             }
             Slot& sl = slots_[static_cast<size_t>(best)];
             const llama_seq_id seq = static_cast<llama_seq_id>(best + 1);
-            size_t reuse = prefix_reuse_ ? best_n : 0;
+            // Only what was read as prompt: KV written while generating was
+            // computed a token at a time and differs from a fresh read (r9rd).
+            size_t reuse = prefix_reuse_ ? std::min({best_n, sl.prefilled, sl.kv.size()}) : 0;
             if (reuse >= r->prompt.size()) reuse = r->prompt.size() - 1;  // the last token gives the logits
+            if (reuse_align_) reuse -= reuse % reuse_align_;
             if (!llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(reuse), -1)) {
                 llama_memory_seq_rm(mem, seq, -1, -1);
                 reuse = 0;
             }
             sl.kv.resize(reuse);
+            sl.prefilled = reuse;
             sl.busy = true;
             r->slot = best;
             r->fed = reuse;
@@ -1274,6 +1290,7 @@ private:
                     sl.kv.insert(sl.kv.end(), f.r->prompt.begin() + static_cast<long>(f.r->fed),
                                  f.r->prompt.begin() + static_cast<long>(f.r->fed) + f.n);
                     f.r->fed += static_cast<size_t>(f.n);
+                    sl.prefilled = sl.kv.size();
                 }
             }
 
@@ -1393,6 +1410,7 @@ private:
     static constexpr size_t kMinRestoreGain = 64;
 
     bool prefix_reuse_ = true;
+    size_t reuse_align_ = 0;   // r9rd: see the constructor
     int snapshot_slots_ = 2;
     std::vector<llama_token> kv_tokens_;  // tokens currently in seq 0's KV
     std::vector<KvSnapshot> snapshots_;

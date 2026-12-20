@@ -820,6 +820,25 @@ class EngineManager:
             s["last"] = time.time()
             s["chunks"] += 1
 
+    def stream_write(self, sid: int, wfile, data: bytes) -> None:
+        """A token to the caller. While the write blocks (a caller that stopped
+        reading: its connection stays open behind a proxy) the stream is out of
+        stall_state(): the engine is generating; the caller isn't taking it.
+        2026-12-19: three abandoned streams made the engine refuse every new
+        request as stalled."""
+        s = self._streams.get(sid)
+        if s is not None:
+            s["last"] = time.time()
+            s["chunks"] += 1
+            s["writing"] = s["last"]
+        try:
+            wfile.write(data)
+            wfile.flush()
+        finally:
+            if s is not None:
+                s["writing"] = None
+                s["last"] = time.time()
+
     def stream_end(self, sid: int) -> None:
         with self._lock:
             self._streams.pop(sid, None)
@@ -831,7 +850,13 @@ class EngineManager:
         next one in STREAM_TOKEN_STALL_S)."""
         now = time.time() if now is None else now
         with self._lock:
-            live = list(getattr(self, "_streams", {}).values())
+            streams = list(getattr(self, "_streams", {}).values())
+        live = [x for x in streams if not x.get("writing")]
+        for x in streams:
+            if x.get("writing") and now - x["writing"] > STREAM_TOKEN_STALL_S and not x.get("warned_reader"):
+                x["warned_reader"] = True
+                logger.warning("A caller isn't reading its stream: one write has waited %.0fs (not an engine "
+                               "stall; the stream ends when its connection does)", now - x["writing"])
         if not live:
             return None
         s = max(live, key=lambda x: now - x["last"])
@@ -1679,9 +1704,7 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
                 line = resp.readline()
                 if not line:
                     break
-                self.manager.stream_progress(sid)
-                self.wfile.write(line)
-                self.wfile.flush()
+                self.manager.stream_write(sid, self.wfile, line)
         except Exception as e:
             logger.warning("Stream proxy error: %s", e)
             try:
@@ -1758,9 +1781,7 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             self.end_headers()
 
             def write_fn(data: bytes) -> None:
-                self.manager.stream_progress(sid)
-                self.wfile.write(data)
-                self.wfile.flush()
+                self.manager.stream_write(sid, self.wfile, data)
 
             if self.path == "/v1/completions":  # ifzh: raw prompt, completion chunks
                 cpp.complete_to_writer(

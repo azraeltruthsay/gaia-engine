@@ -105,3 +105,52 @@ def test_caller_hanging_up_stops_generation_and_frees_the_lock(monkeypatch, capl
     assert steps == [0]
     assert lock.acquire(blocking=False)
     assert "Caller hung up" in caplog.text and "Generation failed" not in caplog.text
+
+
+class _Stuck:
+    """A caller that stopped reading: the write blocks until released."""
+
+    def __init__(self):
+        self.go = threading.Event()
+
+    def write(self, b):
+        self.go.wait(5)
+
+    def flush(self):
+        pass
+
+
+def test_a_caller_not_reading_is_not_an_engine_stall(caplog):
+    m = _manager()
+    sid, waiting = m.stream_begin(), m.stream_begin()       # one blocked on its caller, one on the engine
+    out = _Stuck()
+    t = threading.Thread(target=m.stream_write, args=(sid, out, b"data: x\n\n"))
+    t.start()
+    for _ in range(100):
+        if m._streams[sid].get("writing"):
+            break
+        threading.Event().wait(0.01)
+    m.stream_progress(waiting)
+    later = m._streams[sid]["writing"] + mgr.STREAM_TOKEN_STALL_S + 5
+    m._streams[waiting]["last"] = later - 1                  # the engine is still producing for this one
+    with caplog.at_level("WARNING"):
+        assert not m.stall_state(now=later)["stalled"]
+    assert "isn't reading" in caplog.text
+    out.go.set()
+    t.join(5)
+    assert m._streams[sid]["writing"] is None and m._streams[sid]["chunks"] == 1
+
+
+def test_only_a_blocked_caller_means_no_stall_state():
+    m = _manager()
+    sid = m.stream_begin()
+    m._streams[sid]["writing"] = m._streams[sid]["since"] - mgr.STREAM_FIRST_TOKEN_STALL_S - 5
+    assert m.stall_state() is None and m.stall_refusal() is None
+
+
+def test_an_engine_stall_beside_a_blocked_caller_still_refuses():
+    m = _manager()
+    blocked, quiet = m.stream_begin(), m.stream_begin()
+    m._streams[blocked]["writing"] = m._streams[blocked]["since"]
+    m._streams[quiet]["last"] -= mgr.STREAM_FIRST_TOKEN_STALL_S + 5
+    assert m.stall_refusal()[0] == 503

@@ -424,6 +424,7 @@ class SAETrainer:
                 "norm_std": sae._norm_std,
                 "hidden_size": sae.hidden_size,
                 "num_features": sae.num_features,
+                "k": sae.k,
                 "labels": self.feature_labels.get(layer_idx, {}),
             }, atlas_dir / f"layer_{layer_idx}.pt")
 
@@ -446,12 +447,26 @@ class SAETrainer:
         if not atlas_dir.exists():
             raise FileNotFoundError(f"Atlas directory not found: {path}")
 
+        # Atlases saved before the top-k setting was stored in each layer file
+        # name it in analysis.json; without it a top-k SAE would encode densely.
+        trained_k: Dict[str, Optional[int]] = {}
+        analysis = atlas_dir / "analysis.json"
+        if analysis.exists():
+            try:
+                a = json.loads(analysis.read_text())
+                for layer, r in (a.get("training_results") or {}).items():
+                    trained_k[str(layer)] = r.get("top_k")
+                trained_k.setdefault("*", a.get("top_k"))
+            except (ValueError, AttributeError):
+                pass
+
         loaded = 0
         for sae_file in sorted(atlas_dir.glob("layer_*.pt")):
             layer_idx = int(sae_file.stem.split("_")[1])
             checkpoint = torch.load(sae_file, map_location=self.device, weights_only=True)
 
-            sae = SparseAutoencoder(checkpoint["hidden_size"], checkpoint["num_features"])
+            k = checkpoint.get("k", trained_k.get(str(layer_idx), trained_k.get("*")))
+            sae = SparseAutoencoder(checkpoint["hidden_size"], checkpoint["num_features"], k=k)
             sae.encoder.weight.data = checkpoint["encoder_weight"].to(self.device)
             sae.encoder.bias.data = checkpoint["encoder_bias"].to(self.device)
             sae.decoder.weight.data = checkpoint["decoder_weight"].to(self.device)
@@ -468,6 +483,49 @@ class SAETrainer:
             loaded += 1
 
         logger.info("Atlas loaded from %s (%d layers)", path, loaded)
+
+    def fidelity(self, layers: Optional[List[int]] = None) -> Dict:
+        """How well the loaded atlas still describes this model (hglq).
+
+        Encodes the activations recorded since the atlas was trained
+        (self.activations, from record_activations[_gguf] on fresh text) with
+        each layer's SAE, normalized by the atlas's own mean and std, and
+        reports per layer:
+          fve           fraction of variance the SAE rebuilds (1.0 = all)
+          l0            features active per sample
+          active        distinct features that fired
+          drift         mean |z| of the new activations' mean under the atlas's
+                        normalization (0 = centred where the atlas was trained)
+        A drop in fve against the same measure on the atlas's own corpus says
+        the map no longer holds for these weights or this kind of text.
+        """
+        out: Dict = {"layers": {}}
+        fves = []
+        for layer_idx in layers or sorted(self.saes):
+            sae, acts = self.saes.get(layer_idx), self.activations.get(layer_idx)
+            if sae is None or not acts:
+                continue
+            x = torch.cat([a.reshape(-1, a.shape[-1]).float().cpu() for a in acts])
+            z = (x - sae._norm_mean) / sae._norm_std
+            with torch.no_grad():
+                rebuilt, enc = [], []
+                for i in range(0, len(z), 1024):
+                    r, e = sae(z[i:i + 1024].to(self.device))
+                    rebuilt.append(r.float().cpu())
+                    enc.append((e > 1e-6).cpu())
+                r, e = torch.cat(rebuilt), torch.cat(enc)
+            resid = ((z - r) ** 2).sum()
+            total = ((z - z.mean(dim=0)) ** 2).sum().clamp(min=1e-9)
+            fve = float(1 - resid / total)
+            fves.append(fve)
+            out["layers"][layer_idx] = {
+                "samples": int(len(z)), "fve": round(fve, 4),
+                "l0": round(float(e.float().sum(dim=-1).mean()), 2),
+                "active": int(e.any(dim=0).sum()), "features": sae.num_features,
+                "drift": round(float(z.mean(dim=0).abs().mean()), 4),
+            }
+        out["mean_fve"] = round(sum(fves) / len(fves), 4) if fves else None
+        return out
 
     def analyze_prompt(self, prompt: str, layer_idx: int,
                         system_prompt: str = "You are GAIA, a sovereign AI.",

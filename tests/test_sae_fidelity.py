@@ -29,3 +29,41 @@ def test_fidelity_and_topk_round_trip(tmp_path):
     ck = torch.load(f"{d}/layer_3.pt"); ck.pop("k"); torch.save(ck, f"{d}/layer_3.pt")
     json.dump({"training_results": {"3": {"top_k": 8}}}, open(f"{d}/analysis.json", "w"))
     v = SAETrainer(model=None, tokenizer=None, device="cpu"); v.load_atlas(d); assert v.saes[3].k == 8
+
+
+class _Tok:
+    """Characters as tokens: enough to check which positions are kept."""
+    def encode(self, text, return_tensors=None):
+        ids = [ord(c) for c in text]
+        return torch.tensor([ids]) if return_tensors == "pt" else ids
+
+
+class _Model(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.w = torch.nn.Parameter(torch.zeros(1))
+
+    def forward(self, ids, output_hidden_states=True):
+        h = ids.float().unsqueeze(-1).repeat(1, 1, 4)
+        return type("Out", (), {"hidden_states": (h, h)})()
+
+
+def test_shared_system_prefix_kept_once(monkeypatch):
+    import gaia_engine.core as core
+
+    class Fmt:
+        def __init__(self, tok): pass
+        def format_system(self, s): return f"<S>{s}</S>"
+        def format_message(self, role, m): return f"<U>{m}</U>"
+        def assistant_prefix(self, enable_thinking=True): return "<A>"
+    monkeypatch.setattr(core, "ChatFormatter", Fmt)
+    t = SAETrainer(_Model(), _Tok(), device="cpu")
+    sysp = "You are GAIA."
+    n_prefix = len(f"<S>{sysp}</S>\n")
+    stats = t.record_activations(["one", "two", "three"], layers=[1], system_prompt=sysp)
+    lens = [a.shape[0] for a in t.activations[1]]
+    full = [len(f"<S>{sysp}</S>\n<U>{p}</U>\n<A>") for p in ("one", "two", "three")]
+    assert lens == [full[0], full[1] - n_prefix, full[2] - n_prefix]
+    assert stats["shared_prefix_tokens_skipped"] == 2 * n_prefix
+    t.record_activations(["one", "two"], layers=[1], system_prompt=sysp, shared_prefix_once=False)
+    assert [a.shape[0] for a in t.activations[1]] == full[:2]

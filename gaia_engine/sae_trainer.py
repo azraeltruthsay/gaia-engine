@@ -99,11 +99,15 @@ class SAETrainer:
 
     def record_activations(self, prompts: List[str], layers: List[int],
                             system_prompt: str = "You are GAIA, a sovereign AI.",
-                            batch_size: int = 1) -> Dict:
+                            batch_size: int = 1, shared_prefix_once: bool = True) -> Dict:
         """Record hidden state activations for a corpus of prompts.
 
-        Captures the last token's hidden state at each target layer
-        for every prompt. These become training data for the SAE.
+        Captures every token's hidden state at each target layer for every
+        prompt. These become training data for the SAE.
+
+        shared_prefix_once: the system prompt is the same tokens in every
+        prompt; keep them from the first prompt only (hglq: they were 43% of
+        PRIME_V2B's samples, the same sentence 134 times).
         """
         self.model.eval()
         self.activations = {l: [] for l in layers}
@@ -114,6 +118,8 @@ class SAETrainer:
 
         from gaia_engine.core import ChatFormatter
         _fmt = ChatFormatter(self.tokenizer)
+        prefix_ids = self.tokenizer.encode(_fmt.format_system(system_prompt) + "\n")
+        skipped = 0
 
         for i, prompt_text in enumerate(prompts):
             full = (_fmt.format_system(system_prompt) + "\n"
@@ -121,6 +127,10 @@ class SAETrainer:
                     + _fmt.assistant_prefix(enable_thinking=True))
             ids = self.tokenizer.encode(full, return_tensors="pt").to(self.device)
             total_tokens += ids.shape[1]
+            n = len(prefix_ids)
+            start_at = n if (shared_prefix_once and i > 0
+                             and ids[0, :n].tolist() == prefix_ids and ids.shape[1] > n) else 0
+            skipped += start_at
 
             with torch.no_grad():
                 out = self.model(ids, output_hidden_states=True)
@@ -130,7 +140,7 @@ class SAETrainer:
             for layer_idx in layers:
                 if layer_idx < len(hidden_states):
                     # Capture ALL token positions (not just last) for richer data
-                    hs = hidden_states[layer_idx][0].detach().cpu()  # [seq_len, hidden_size]
+                    hs = hidden_states[layer_idx][0, start_at:].detach().cpu()  # [seq_len, hidden_size]
                     self.activations[layer_idx].append(hs)
 
             if (i + 1) % 50 == 0:
@@ -143,6 +153,7 @@ class SAETrainer:
             "tokens": total_tokens,
             "layers": layers,
             "elapsed_s": round(elapsed, 1),
+            "shared_prefix_tokens_skipped": skipped,
             "activations_per_layer": {
                 l: sum(a.shape[0] for a in acts)
                 for l, acts in self.activations.items()

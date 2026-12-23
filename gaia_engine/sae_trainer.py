@@ -431,12 +431,21 @@ class SAETrainer:
             sae.eval()
             self.saes[layer_idx] = sae
 
-            # Compute final stats
+            # Compute final stats, a chunk at a time: encoding every sample at
+            # once (114k x 8192 floats, twice with top-k) ran a 16 GB GPU out
+            # of memory, which WSL reports as "CUDA driver error: device not ready".
             with torch.no_grad():
-                _, final_enc = sae(all_acts_device)
-                active_features = (final_enc.mean(dim=0) > 0.01).sum().item()
-                l0_per_sample = (final_enc > 1e-6).float().sum(dim=-1).mean().item()
-                top_features = final_enc.mean(dim=0).topk(10)
+                enc_sum = torch.zeros(num_features, device=self.device)
+                l0_sum = 0.0
+                for i in range(0, n_samples, 4096):
+                    _, enc = sae(all_acts_device[i:i + 4096])
+                    enc_sum += enc.sum(dim=0)
+                    l0_sum += (enc > 1e-6).float().sum().item()
+                    del enc
+                enc_mean = enc_sum / max(n_samples, 1)
+                active_features = (enc_mean > 0.01).sum().item()
+                l0_per_sample = l0_sum / max(n_samples, 1)
+                top_features = enc_mean.topk(10)
 
             # Store normalization params for inference
             sae._norm_mean = mean

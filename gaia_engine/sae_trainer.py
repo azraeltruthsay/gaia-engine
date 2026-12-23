@@ -463,6 +463,15 @@ class SAETrainer:
                 "top_feature_strengths": [round(v, 4) for v in top_features.values.tolist()],
             }
 
+            # Free this layer's GPU copies before the next: on a 16 GB GPU
+            # beside a loaded model they built up until the third layer
+            # failed (WSL: "CUDA driver error: device not ready").
+            del all_acts_device, all_acts_norm, all_acts, optimizer
+            if torch.cuda.is_available() and str(self.device).startswith("cuda"):
+                torch.cuda.empty_cache()
+                logger.info("  layer %d done: GPU %.2f GB allocated, %.2f GB reserved", layer_idx,
+                            torch.cuda.memory_allocated() / 1e9, torch.cuda.memory_reserved() / 1e9)
+
         return results
 
     def save_atlas(self, path: str):

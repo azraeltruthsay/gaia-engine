@@ -380,8 +380,11 @@ class SAETrainer:
             sae._norm_cut = norm_cut
             optimizer = torch.optim.Adam(sae.parameters(), lr=lr)
 
-            # Move data to device — ensure contiguous float32, detached from model graph
-            all_acts_device = all_acts_norm.detach().clone().to(self.device)
+            # The data stays on the CPU and goes to the GPU a batch at a time
+            # (hglq): on WSL, the whole layer as one GPU block (~2 GB a layer,
+            # freed after it) wasn't given back, and the card filled up a
+            # layer at a time until "CUDA driver error: device not ready".
+            all_acts_device = all_acts_norm.detach().contiguous()
 
             # Train
             start = time.time()
@@ -395,7 +398,7 @@ class SAETrainer:
 
                 for batch_start in range(0, n_samples, batch_size):
                     batch_idx = perm[batch_start:batch_start + batch_size]
-                    batch = all_acts_device[batch_idx]
+                    batch = all_acts_device[batch_idx].to(self.device, non_blocking=False)
 
                     reconstructed, encoded = sae(batch)
 
@@ -421,7 +424,7 @@ class SAETrainer:
                     avg_recon = total_recon / n_batches
                     avg_sparse = total_sparse / n_batches
                     with torch.no_grad():
-                        _, enc = sae(all_acts_device[:1000])
+                        _, enc = sae(all_acts_device[:1000].to(self.device))
                         active = (enc.mean(dim=0) > 0.01).sum().item()   # features ever-active
                         l0 = (enc > 1e-6).float().sum(dim=-1).mean().item()  # features/sample (the real measure)
                     logger.info("  Layer %d epoch %d/%d: loss=%.4f (recon=%.4f sparse=%.4f) L0=%.1f active=%d/%d",
@@ -438,7 +441,7 @@ class SAETrainer:
                 enc_sum = torch.zeros(num_features, device=self.device)
                 l0_sum = 0.0
                 for i in range(0, n_samples, 4096):
-                    _, enc = sae(all_acts_device[i:i + 4096])
+                    _, enc = sae(all_acts_device[i:i + 4096].to(self.device))
                     enc_sum += enc.sum(dim=0)
                     l0_sum += (enc > 1e-6).float().sum().item()
                     del enc
@@ -471,7 +474,8 @@ class SAETrainer:
             self.saes[layer_idx] = sae.cpu() if keep_on_cpu else sae
             del all_acts_device, all_acts_norm, all_acts, optimizer
             if torch.cuda.is_available() and str(self.device).startswith("cuda"):
-                torch.cuda.empty_cache()
+                # no empty_cache: blocks handed back on WSL weren't returned to
+                # the card; kept in PyTorch's cache, the next layer reuses them
                 logger.info("  layer %d done: GPU %.2f GB allocated, %.2f GB reserved", layer_idx,
                             torch.cuda.memory_allocated() / 1e9, torch.cuda.memory_reserved() / 1e9)
 

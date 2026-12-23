@@ -137,6 +137,74 @@ def _media_bytes(part: dict) -> Optional[bytes]:
     raise ValueError(f"unsupported media url: {url[:40]}")
 
 
+# ── Hearing (idr0.7.1) ───────────────────────────────────────────────────────
+# Core heard at 43-48% WER in the house format with the audio first, 25% in
+# Gemma 4's own format with the audio after the text (hearing test
+# 2026-12-23). GAIA_AUDIO_STOCK_FORMAT=1 renders a request that carries audio
+# in the stock format, audio after the text; every other request is as before.
+# GAIA_AUDIO_ADAPTER names an "ear" LoRA that is on for audio requests only.
+
+_AUDIO_PARTS = ("input_audio", "audio_url")
+
+
+def _audio_stock_enabled() -> bool:
+    return os.environ.get("GAIA_AUDIO_STOCK_FORMAT", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_audio_part(part) -> bool:
+    return isinstance(part, dict) and part.get("type", "") in _AUDIO_PARTS
+
+
+def _has_audio(messages) -> bool:
+    """Whether any message carries an audio part."""
+    for m in messages or ():
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, list) and any(_is_audio_part(p) for p in content):
+            return True
+    return False
+
+
+def _audio_last(messages: list) -> list:
+    """Messages with each one's audio parts moved after its other parts, and
+    text parts trimmed, as Gemma 4's own chat template trims them (the
+    measured condition: text, then the clip). Order among the audio parts, and
+    among the rest, is kept, so media bytes still follow their markers."""
+    out = []
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list):
+            rest = [p for p in content if not _is_audio_part(p)]
+            audio = [p for p in content if _is_audio_part(p)]
+            parts = [{**p, "text": str(p.get("text", "")).strip()}
+                     if isinstance(p, dict) and p.get("type") == "text" else p
+                     for p in rest + audio]
+            out.append({**m, "content": parts})
+        elif isinstance(content, str):
+            out.append({**m, "content": content.strip()})
+        else:
+            out.append(m)
+    return out
+
+
+def _resolve_adapter_file(spec: str) -> str:
+    """GAIA_AUDIO_ADAPTER as an adapter.gguf path: a file, a directory holding
+    adapter.gguf, or a bare name under GAIA_AUDIO_ADAPTER_ROOT
+    (/models/lora_adapters, then its tier1_global/). "" if none is found."""
+    spec = (spec or "").strip()
+    if not spec:
+        return ""
+    if os.sep in spec or spec.startswith("."):
+        cands = [spec]
+    else:
+        root = os.environ.get("GAIA_AUDIO_ADAPTER_ROOT", "/models/lora_adapters")
+        cands = [os.path.join(root, spec), os.path.join(root, "tier1_global", spec)]
+    for c in cands:
+        f = os.path.join(c, "adapter.gguf") if os.path.isdir(c) else c
+        if os.path.isfile(f):
+            return f
+    return ""
+
+
 class GaiaCppBackendAdapter:
     """
     In-process GGUF backend using gaia_cpp C++ extension.
@@ -286,6 +354,14 @@ class GaiaCppBackendAdapter:
                     logger.info("gaia_cpp: projector %s (vision=%s, audio=%s)",
                                 mmproj, info["vision"], info["audio"])
 
+        # idr0.7.1: hearing. Both off by default (today's behaviour exactly).
+        self._audio_stock = _audio_stock_enabled()
+        self._ear_id = -1
+        self._ear_path = ""
+        ear = os.environ.get("GAIA_AUDIO_ADAPTER", "").strip()
+        if ear:
+            self._load_ear(ear)
+
         # ojwf: MTP speculative decoding. GAIA_CPP_MTP_DRAFT names a draft
         # "assistant" GGUF made for this model (Gemma 4 12B:
         # google/gemma-4-12B-it-assistant); GAIA_CPP_MTP_N is the draft length.
@@ -324,7 +400,15 @@ class GaiaCppBackendAdapter:
             "vram_mb":     (int(self._backend.vram_mb()) if hasattr(self._backend, "vram_mb") else 0),
             "mtp":         self.mtp_stats(),
             "media":       (self._backend.media_info() if hasattr(self._backend, "media_info") else {}),
+            **self._hearing_health(),
         }
+
+    def _hearing_health(self) -> dict:
+        """idr0.7.1's hearing settings; nothing when both are off."""
+        if not getattr(self, "_audio_stock", False) and not os.environ.get("GAIA_AUDIO_ADAPTER", "").strip():
+            return {}
+        return {"hearing": {"stock_format": bool(getattr(self, "_audio_stock", False)),
+                            "ear_adapter": getattr(self, "_ear_path", "") or None}}
 
     def mtp_stats(self) -> dict:
         """MTP draft counters ({} on an extension without MTP). Like kv_stats,
@@ -577,9 +661,8 @@ class GaiaCppBackendAdapter:
         text = None
         with self._generation():
             if media:
-                result = self._call(self._backend.generate_media, repetition_penalty,
-                                    prompt, media, token_callback, max_tokens, temperature, top_p, 0,
-                                    bool(self.capture_layers))
+                result = self._generate_media(prompt, media, token_callback, max_tokens, temperature,
+                                              top_p, repetition_penalty, self._wants_ear(messages))
             elif thinking_budget > 0 and enable_thinking:
                 text, p_tok, c_tok, result = self._generate_budgeted(
                     prompt, token_callback, max_tokens, temperature, top_p, repetition_penalty,
@@ -670,9 +753,8 @@ class GaiaCppBackendAdapter:
         text = None
         with self._generation():
             if media:
-                result = self._call(self._backend.generate_media, repetition_penalty,
-                                    prompt, media, None, max_tokens, temperature, top_p, 0,
-                                    bool(self.capture_layers))
+                result = self._generate_media(prompt, media, None, max_tokens, temperature,
+                                              top_p, repetition_penalty, self._wants_ear(messages))
             elif thinking_budget > 0 and enable_thinking:
                 text, p_tok, c_tok, result = self._generate_budgeted(
                     prompt, None, max_tokens, temperature, top_p, repetition_penalty,
@@ -829,6 +911,49 @@ class GaiaCppBackendAdapter:
         self._lora_path = None
         logger.info("LoRA adapters cleared")
 
+    # ── The ear (idr0.7.1): an adapter for audio requests only ────────────────
+    #
+    # The extension parses the adapter once at start (load_lora_standby) and
+    # keeps it detached. generate_media(..., lora_extra=id) attaches it next to
+    # whatever adapter set is active, for that request only, and puts the set
+    # back before it returns: llama.cpp applies LoRA per graph, so switching is
+    # a pointer swap and a graph rebuild, not a reload. It is all done under
+    # the extension's run-alone lock, which the slot scheduler also waits on,
+    # so no other request (one slot or several) ever runs with the ear on.
+    # The KV cache can't mix the two states either: a media request reads its
+    # prompt into an emptied cache, takes no snapshot and leaves the cache
+    # empty, and the run-alone lock drops the slots' cached prompts; only text
+    # prompts are ever cached, and those always run without the ear.
+
+    def _load_ear(self, spec: str) -> None:
+        path = _resolve_adapter_file(spec)
+        if not path:
+            logger.warning("gaia_cpp: GAIA_AUDIO_ADAPTER=%r: no adapter.gguf found; hearing without an ear", spec)
+            return
+        if not hasattr(self._backend, "load_lora_standby"):
+            logger.warning("gaia_cpp: GAIA_AUDIO_ADAPTER set, but this extension predates per-request "
+                           "adapters (rebuild gaia_cpp); hearing without an ear")
+            return
+        ear = int(self._backend.load_lora_standby(path))
+        if ear < 0:
+            logger.warning("gaia_cpp: could not load the ear adapter %s; hearing without it", path)
+            return
+        self._ear_id, self._ear_path = ear, path
+        logger.info("gaia_cpp: ear adapter %s on for audio requests only", path)
+
+    def _wants_ear(self, messages) -> bool:
+        return getattr(self, "_ear_id", -1) >= 0 and _has_audio(messages)
+
+    def _generate_media(self, prompt: str, media: list, token_callback, max_tokens: int,
+                        temperature: float, top_p: float, repetition_penalty: float, ear: bool):
+        """generate_media, with the ear adapter on for this request when `ear`."""
+        args = (prompt, media, token_callback, max_tokens, temperature, top_p, 0,
+                bool(self.capture_layers))
+        if not ear:
+            return self._call(self._backend.generate_media, repetition_penalty, *args)
+        return self._backend.generate_media(*args, repetition_penalty,
+                                            lora_extra=self._ear_id, lora_extra_scale=1.0)
+
     # ── Prompt formatting ─────────────────────────────────────────────────────
 
     def _template_thinks(self) -> bool:
@@ -938,8 +1063,18 @@ class GaiaCppBackendAdapter:
         `media` (frlp): pass a list to collect image/audio bytes for
         generate_media(); the prompt then carries a marker for each.
         """
-        messages = [{**m, "content": self._content(m.get("content", ""), media)} for m in messages]
         is_gemma = self._family() == "gemma"
+        # idr0.7.1: a request with audio, in Gemma 4's own format, audio after
+        # the text. Thinking only when asked for natively: in this format
+        # thinking is on with <|think|> in the system turn, whereas the house
+        # format's "thinking on" only leaves the empty block out.
+        if is_gemma and getattr(self, "_audio_stock", False) and _has_audio(messages):
+            from gaia_engine.prompt_format import stock_gemma4
+            messages = [{**m, "content": self._content(m.get("content", ""), media)}
+                        for m in _audio_last(messages)]
+            return stock_gemma4(messages, enable_thinking=bool(enable_thinking and native_thinking))
+
+        messages = [{**m, "content": self._content(m.get("content", ""), media)} for m in messages]
 
         if is_gemma and getattr(self, "prompt_format", "house") == "stock":
             from gaia_engine.prompt_format import stock_gemma4

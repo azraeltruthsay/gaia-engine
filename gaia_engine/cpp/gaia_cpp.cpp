@@ -410,6 +410,28 @@ public:
         // Adapters freed automatically with model (b8250+)
     }
 
+    // ── Standby adapters, on for one request (idr0.7.1) ──────────────────────
+    //
+    // load_lora_standby() parses an adapter once and keeps it detached; it
+    // returns its id (-1 on failure). generate_media(..., lora_extra=id)
+    // attaches it next to the active set for that request only and restores
+    // the set before returning. Attaching is a pointer swap plus a graph
+    // rebuild (llama.cpp applies LoRA per graph), not a reload. It happens
+    // under the run-alone lock, which the slot scheduler waits on too, so no
+    // other request runs while it is attached; and the KV can't carry it over:
+    // a media request reads into an emptied cache, takes no snapshot and
+    // leaves the cache empty (and the lock drops the slots' cached prompts).
+    // clear_lora() leaves standby adapters loaded; they go with the model.
+    int load_lora_standby(const std::string& path) {
+        ExclusiveLock lock(this, /*drops_slots=*/false);  // the active set is untouched
+        llama_adapter_lora* adapter = llama_adapter_lora_init(model_, path.c_str());
+        if (!adapter) return -1;
+        standby_lora_.push_back(adapter);
+        return static_cast<int>(standby_lora_.size()) - 1;
+    }
+
+    int standby_lora_count() const { return static_cast<int>(standby_lora_.size()); }
+
     // ── MTP speculative decoding (ojwf) ─────────────────────────────────────
 
     // Load an MTP draft model and turn speculative decoding on. n_max is how
@@ -544,11 +566,31 @@ public:
         float top_p,
         int top_k,
         bool capture_hidden,
-        float repeat_penalty = 1.0f
+        float repeat_penalty = 1.0f,
+        int lora_extra = -1,
+        float lora_extra_scale = 1.0f
     ) {
         ExclusiveLock lock(this);
         repeat_penalty_ = repeat_penalty;
         if (!mtmd_) throw std::runtime_error("no projector loaded (load_mmproj)");
+
+        // A standby adapter for this request only (idr0.7.1); put back on
+        // every way out, before the lock is released (declared after it).
+        struct LoraRestore {
+            LlamaCppBackend* b = nullptr;
+            ~LoraRestore() { if (b) b->_apply_active_lora(); }
+        } lora_restore;
+        if (lora_extra >= 0) {
+            if (lora_extra >= static_cast<int>(standby_lora_.size()))
+                throw std::runtime_error("unknown standby adapter " + std::to_string(lora_extra));
+            std::vector<llama_adapter_lora*> a = lora_adapters_;
+            std::vector<float> sc = lora_scales_;
+            a.push_back(standby_lora_[static_cast<size_t>(lora_extra)]);
+            sc.push_back(lora_extra_scale);
+            lora_restore.b = this;
+            if (llama_set_adapters_lora(ctx_, a.data(), a.size(), sc.data()) != 0)
+                throw std::runtime_error("could not attach standby adapter " + std::to_string(lora_extra));
+        }
 
         std::vector<mtmd_bitmap*> bitmaps;
         auto free_bitmaps = [&]() { for (auto* b : bitmaps) mtmd_bitmap_free(b); bitmaps.clear(); };
@@ -1393,6 +1435,13 @@ private:
     std::mutex inference_mtx_;
     std::vector<llama_adapter_lora*> lora_adapters_;
     std::vector<float> lora_scales_;
+    std::vector<llama_adapter_lora*> standby_lora_;   // idr0.7.1: attached per request
+
+    // Attach exactly the active set again (inference_mtx_ held).
+    void _apply_active_lora() {
+        if (lora_adapters_.empty()) llama_set_adapters_lora(ctx_, nullptr, 0, nullptr);
+        else llama_set_adapters_lora(ctx_, lora_adapters_.data(), lora_adapters_.size(), lora_scales_.data());
+    }
 
     // ── KV reuse state (d12t) ─────────────────────────────────────────────
     struct KvSnapshot {
@@ -1994,6 +2043,9 @@ PYBIND11_MODULE(gaia_cpp, m) {
             py::arg("path"), py::arg("scale") = 1.0f, py::call_guard<py::gil_scoped_release>())
         .def("clear_lora", &LlamaCppBackend::clear_lora, py::call_guard<py::gil_scoped_release>())
         .def("active_adapter_count", &LlamaCppBackend::active_adapter_count)
+        .def("load_lora_standby", &LlamaCppBackend::load_lora_standby, py::arg("path"),
+             py::call_guard<py::gil_scoped_release>())
+        .def("standby_lora_count", &LlamaCppBackend::standby_lora_count)
         // d12t: KV cache control
         .def("set_prefix_reuse",   &LlamaCppBackend::set_prefix_reuse, py::arg("enabled"))
         .def("set_snapshot_slots", &LlamaCppBackend::set_snapshot_slots, py::arg("n"))
@@ -2023,7 +2075,7 @@ PYBIND11_MODULE(gaia_cpp, m) {
                std::vector<std::string> media,      // file bytes (bytes objects)
                py::object token_callback,           // None for non-streaming
                int max_tokens, float temperature, float top_p, int top_k,
-               bool capture_hidden, float repeat_penalty) {
+               bool capture_hidden, float repeat_penalty, int lora_extra, float lora_extra_scale) {
                 std::function<void(const std::string&)> cb;
                 if (!token_callback.is_none()) {
                     cb = [&token_callback](const std::string& delta) {
@@ -2035,14 +2087,16 @@ PYBIND11_MODULE(gaia_cpp, m) {
                 {
                     py::gil_scoped_release release;
                     result = self.generate_media(prompt, media, cb, max_tokens, temperature, top_p,
-                                                 top_k, capture_hidden, repeat_penalty);
+                                                 top_k, capture_hidden, repeat_penalty,
+                                                 lora_extra, lora_extra_scale);
                 }
                 return result;
             },
             py::arg("prompt"), py::arg("media"), py::arg("token_callback") = py::none(),
             py::arg("max_tokens") = 512, py::arg("temperature") = 0.7f, py::arg("top_p") = 0.9f,
             py::arg("top_k") = 0, py::arg("capture_hidden") = false,
-            py::arg("repeat_penalty") = 1.0f)
+            py::arg("repeat_penalty") = 1.0f,
+            py::arg("lora_extra") = -1, py::arg("lora_extra_scale") = 1.0f)
 
         .def("read_hidden",
             [](LlamaCppBackend& self, const std::string& prompt, std::vector<int> layers) {

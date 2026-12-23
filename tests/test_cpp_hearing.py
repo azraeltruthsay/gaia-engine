@@ -1,0 +1,223 @@
+"""idr0.7.1: hearing on gaia_cpp. GAIA_AUDIO_STOCK_FORMAT renders a request
+that carries audio in Gemma 4's own format with the audio after the text;
+GAIA_AUDIO_ADAPTER is an "ear" LoRA on for audio requests only. Both off by
+default, and then every prompt is byte for byte what it was."""
+
+import base64
+import os
+import re
+import threading
+import types
+
+import pytest
+
+backend = pytest.importorskip("gaia_engine.cpp.backend")
+
+WAV = b"RIFF....WAVEfake"
+PNG = b"\x89PNG\r\n\x1a\nfake"
+ASR = "Transcribe the following speech segment in English into English text."
+
+
+def _adapter(marker="<M>", stock=False, ear=-1):
+    a = object.__new__(backend.GaiaCppBackendAdapter)
+    a._media_marker = marker
+    a.prompt_format = "house"
+    a._family = lambda: "gemma"
+    a._audio_stock = stock
+    a._ear_id = ear
+    a._ear_path = "/models/lora_adapters/ear/adapter.gguf" if ear >= 0 else ""
+    return a
+
+
+def _audio():
+    return {"type": "input_audio", "input_audio": {"data": base64.b64encode(WAV).decode(), "format": "wav"}}
+
+
+def _image():
+    return {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(PNG).decode()}}
+
+
+AUDIO_MSGS = [{"role": "system", "content": "You are GAIA. "},
+              {"role": "user", "content": [_audio(), {"type": "text", "text": " " + ASR + "\n"}]}]
+TEXT_MSGS = [{"role": "system", "content": "You are GAIA."}, {"role": "user", "content": "Hi there"}]
+
+
+# ── flags off: today's prompts exactly ───────────────────────────────────────
+
+def test_flags_default_off(monkeypatch):
+    monkeypatch.delenv("GAIA_AUDIO_STOCK_FORMAT", raising=False)
+    assert backend._audio_stock_enabled() is False
+    monkeypatch.setenv("GAIA_AUDIO_STOCK_FORMAT", "1")
+    assert backend._audio_stock_enabled() is True
+
+
+def test_flag_off_audio_prompt_is_the_house_prompt_byte_for_byte():
+    for thinking in (True, False):
+        media = []
+        p = _adapter(stock=False)._build_prompt(AUDIO_MSGS, enable_thinking=thinking, media=media)
+        tail = "\n<|turn>assistant<turn|>\n" + ("" if thinking else "<|think|>\n\n<|think|>\n\n")
+        assert p == f"<|turn>system<turn|>\nYou are GAIA. \n<|turn>user<turn|>\n<M> {ASR}\n{tail}"
+        assert media == [WAV]
+
+
+def test_flag_off_and_on_text_prompts_identical():
+    for msgs in (TEXT_MSGS, [{"role": "user", "content": [_image(), {"type": "text", "text": "What?"}]}]):
+        for thinking in (True, False):
+            off, on = [], []
+            a = _adapter(stock=False)._build_prompt(msgs, enable_thinking=thinking, media=off)
+            b = _adapter(stock=True)._build_prompt(msgs, enable_thinking=thinking, media=on)
+            assert a == b and off == on
+
+
+# ── flag on: audio requests in the stock format, audio last ──────────────────
+
+def test_flag_on_audio_rendered_stock_with_audio_after_text():
+    media = []
+    p = _adapter(stock=True)._build_prompt(AUDIO_MSGS, enable_thinking=False, media=media)
+    # As gemma-4-12B-it's own template renders it (text trimmed, then the clip),
+    # the condition the hearing test measured at 25% WER instead of 43-48%.
+    assert p == (f"<|turn>system\nYou are GAIA.<turn|>\n<|turn>user\n{ASR}<M><turn|>\n"
+                 "<|turn>model\n<|channel>thought\n<channel|>")
+    assert media == [WAV]
+
+
+def test_flag_on_no_thinking_unless_asked_natively():
+    a = _adapter(stock=True)
+    # "thinking on" in the house sense (the default) must not switch Gemma 4's
+    # thinking on: no <|think|> in the system turn.
+    for p in (a._build_prompt(AUDIO_MSGS, enable_thinking=True, media=[]),
+              a._build_prompt(AUDIO_MSGS, enable_thinking=False, media=[])):
+        assert "<|think|>" not in p and p.endswith("<|turn>model\n<|channel>thought\n<channel|>")
+    asked = a._build_prompt(AUDIO_MSGS, enable_thinking=True, media=[], native_thinking=True)
+    assert asked.startswith("<|turn>system\n<|think|>\nYou are GAIA.") and asked.endswith("<|turn>model\n")
+
+
+def test_audio_moves_after_text_and_images_keep_their_place():
+    msgs = [{"role": "user", "content": [
+        _audio(), {"type": "text", "text": "First"}, _image(), {"type": "text", "text": " then"}]}]
+    media = []
+    p = _adapter(stock=True)._build_prompt(msgs, enable_thinking=False, media=media)
+    assert "<|turn>user\nFirst<M>then<M><turn|>" in p
+    assert media == [PNG, WAV]   # bytes follow their markers
+
+
+def test_stock_audio_only_for_gemma():
+    a = _adapter(stock=True)
+    a._family = lambda: "chatml"
+    a._template_thinks = lambda: True
+    p = a._build_prompt(AUDIO_MSGS, enable_thinking=False, media=[])
+    assert p.startswith("<|im_start|>system\nYou are GAIA. <|im_end|>") and "<M> " + ASR in p
+
+
+# ── the ear: on for audio requests only ──────────────────────────────────────
+
+def _result(text="ok"):
+    return types.SimpleNamespace(text=text, prompt_tokens=10, completion_tokens=1, reused_tokens=0,
+                                 evaluated_tokens=10, snapshot_restored=False, draft_tokens=0,
+                                 draft_accepted=0, hidden_states={})
+
+
+class Ext:
+    """Records which generate call each request made and with what adapter."""
+
+    def __init__(self):
+        self.calls = []
+
+    def generate_media(self, *args, **kw):
+        self.calls.append(("media", kw.get("lora_extra", -1), args[1]))
+        return _result()
+
+    def generate(self, *args, **kw):
+        self.calls.append(("generate", kw.get("lora_extra", -1), None))
+        return _result()
+
+    def generate_stream(self, prompt, cb, *args, **kw):
+        self.calls.append(("stream", kw.get("lora_extra", -1), None))
+        return _result()
+
+
+def _wired(ear):
+    a = _adapter(stock=True, ear=ear)
+    a._backend = Ext()
+    a._request_lock = threading.Lock()
+    a._kv_control = False
+    a.capture_layers = []
+    return a
+
+
+def test_ear_only_on_audio_requests():
+    a = _wired(ear=0)
+    image = [{"role": "user", "content": [{"type": "text", "text": "What?"}, _image()]}]
+    a.generate_json(AUDIO_MSGS, max_tokens=4, temperature=0.0)
+    a.generate_json(TEXT_MSGS, max_tokens=4, temperature=0.0)
+    a.generate_json(image, max_tokens=4, temperature=0.0)
+    a.stream_to_writer(AUDIO_MSGS, max_tokens=4, write_fn=lambda b: None)
+    a.stream_to_writer(TEXT_MSGS, max_tokens=4, write_fn=lambda b: None)
+    assert a._backend.calls == [("media", 0, [WAV]), ("generate", -1, None), ("media", -1, [PNG]),
+                                ("media", 0, [WAV]), ("stream", -1, None)]
+
+
+def test_no_ear_configured_calls_are_as_before():
+    a = _wired(ear=-1)
+    a.generate_json(AUDIO_MSGS, max_tokens=4, temperature=0.0, repetition_penalty=1.1)
+    kind, lora, media = a._backend.calls[0]
+    assert kind == "media" and lora == -1 and media == [WAV]
+
+
+def test_ear_without_projector_is_a_text_request_without_the_ear():
+    a = _wired(ear=0)
+    a._media_marker = ""
+    a.generate_json(AUDIO_MSGS, max_tokens=4, temperature=0.0)
+    assert a._backend.calls == [("generate", -1, None)]
+
+
+def test_load_ear_needs_the_newer_extension(tmp_path, monkeypatch):
+    d = tmp_path / "ear_v1"
+    d.mkdir()
+    (d / "adapter.gguf").write_bytes(b"GGUF")
+    monkeypatch.setenv("GAIA_AUDIO_ADAPTER_ROOT", str(tmp_path))
+    assert backend._resolve_adapter_file("ear_v1") == str(d / "adapter.gguf")
+    assert backend._resolve_adapter_file(str(d)) == str(d / "adapter.gguf")
+    assert backend._resolve_adapter_file("missing") == ""
+
+    old = _adapter()
+    old._backend = types.SimpleNamespace()          # extension without standby adapters
+    old._load_ear("ear_v1")
+    assert old._ear_id == -1
+
+    loaded = []
+    new = _adapter()
+    new._backend = types.SimpleNamespace(load_lora_standby=lambda p: loaded.append(p) or 0)
+    new._load_ear("ear_v1")
+    assert new._ear_id == 0 and loaded == [str(d / "adapter.gguf")]
+    assert new._hearing_health() == {}  # no env set: health unchanged
+    monkeypatch.setenv("GAIA_AUDIO_ADAPTER", "ear_v1")
+    assert new._hearing_health()["hearing"]["ear_adapter"] == str(d / "adapter.gguf")
+
+
+# ── the KV cache never carries the ear's state ───────────────────────────────
+# The extension's guarantee, checked in its source (it can't run here): the
+# ear is attached only inside generate_media, which reads into an emptied
+# cache, takes no snapshot, leaves the cache empty, and puts the adapter set
+# back before the run-alone lock is released; text requests never take it.
+
+def _cpp_source():
+    path = os.path.join(os.path.dirname(backend.__file__), "gaia_cpp.cpp")
+    with open(path) as f:
+        return f.read()
+
+
+def test_ear_kv_never_shared_with_text_requests():
+    src = _cpp_source()
+    m = re.search(r"GenerateResult generate_media\((.*?)\n    // ── KV cache control", src, re.S)
+    assert m, "generate_media not found"
+    body = m.group(1)
+    assert "_take_snapshot" not in body and "_try_restore" not in body
+    assert body.count("llama_memory_clear(llama_get_memory(ctx_), true)") >= 2
+    lock_at = body.index("ExclusiveLock lock(this)")
+    restore_at = body.index("} lora_restore;")
+    attach_at = body.index("standby_lora_[")
+    clear_at = body.index("llama_memory_clear")
+    assert lock_at < restore_at < attach_at < clear_at   # restored before the lock goes
+    # The ear is attached nowhere else.
+    assert src.count("standby_lora_[") == 1

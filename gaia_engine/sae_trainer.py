@@ -97,9 +97,10 @@ class SAETrainer:
         # Feature labels: {layer_idx: {feature_idx: label}}
         self.feature_labels: Dict[int, Dict[int, str]] = {}
 
-    def record_activations(self, prompts: List[str], layers: List[int],
+    def record_activations(self, prompts: List, layers: List[int],
                             system_prompt: str = "You are GAIA, a sovereign AI.",
-                            batch_size: int = 1, shared_prefix_once: bool = True) -> Dict:
+                            batch_size: int = 1, shared_prefix_once: bool = True,
+                            max_tokens_per_prompt: Optional[int] = None, seed: int = 0) -> Dict:
         """Record hidden state activations for a corpus of prompts.
 
         Captures every token's hidden state at each target layer for every
@@ -108,6 +109,15 @@ class SAETrainer:
         shared_prefix_once: the system prompt is the same tokens in every
         prompt; keep them from the first prompt only (hglq: they were 43% of
         PRIME_V2B's samples, the same sentence 134 times).
+
+        A prompt may be {"user": ..., "reply": ...}: a reply she really gave,
+        recorded as her turn, so the atlas sees her own words in place.
+
+        max_tokens_per_prompt: keep at most this many positions per prompt,
+        picked at random (same positions at every layer; `seed` fixes them).
+        Every token of every layer of a large corpus doesn't fit in memory (on
+        WSL, host-memory pressure surfaced as "CUDA driver error: device not
+        ready" mid-recording); a sample of many texts keeps their variety.
         """
         self.model.eval()
         self.activations = {l: [] for l in layers}
@@ -120,11 +130,17 @@ class SAETrainer:
         _fmt = ChatFormatter(self.tokenizer)
         prefix_ids = self.tokenizer.encode(_fmt.format_system(system_prompt) + "\n")
         skipped = 0
+        rng = torch.Generator().manual_seed(seed)
 
         for i, prompt_text in enumerate(prompts):
-            full = (_fmt.format_system(system_prompt) + "\n"
-                    + _fmt.format_message("user", prompt_text) + "\n"
-                    + _fmt.assistant_prefix(enable_thinking=True))
+            if isinstance(prompt_text, dict):     # her own words, where she says them
+                full = (_fmt.format_system(system_prompt) + "\n"
+                        + _fmt.format_message("user", prompt_text["user"]) + "\n"
+                        + _fmt.format_message("assistant", prompt_text["reply"]))
+            else:
+                full = (_fmt.format_system(system_prompt) + "\n"
+                        + _fmt.format_message("user", prompt_text) + "\n"
+                        + _fmt.assistant_prefix(enable_thinking=True))
             ids = self.tokenizer.encode(full, return_tensors="pt").to(self.device)
             total_tokens += ids.shape[1]
             n = len(prefix_ids)
@@ -136,12 +152,17 @@ class SAETrainer:
                 out = self.model(ids, output_hidden_states=True)
 
             hidden_states = out.hidden_states
+            n_pos = ids.shape[1] - start_at
+            pick = None
+            if max_tokens_per_prompt and n_pos > max_tokens_per_prompt:
+                pick = torch.randperm(n_pos, generator=rng)[:max_tokens_per_prompt].sort().values + start_at
 
             for layer_idx in layers:
                 if layer_idx < len(hidden_states):
-                    # Capture ALL token positions (not just last) for richer data
-                    hs = hidden_states[layer_idx][0, start_at:].detach().cpu()  # [seq_len, hidden_size]
+                    h = hidden_states[layer_idx][0]
+                    hs = (h[pick.to(h.device)] if pick is not None else h[start_at:]).detach().cpu()
                     self.activations[layer_idx].append(hs)
+            del out, hidden_states
 
             if (i + 1) % 50 == 0:
                 logger.info("  Recorded %d/%d prompts (%d tokens)",
@@ -297,7 +318,8 @@ class SAETrainer:
                    lr: float = 1e-3,
                    epochs: int = 50,
                    batch_size: int = 256,
-                   top_k: Optional[int] = None) -> Dict:
+                   top_k: Optional[int] = None,
+                  outlier_ratio: Optional[float] = None) -> Dict:
         """Train Sparse Autoencoders on recorded activations.
 
         One SAE per layer, each learning an overcomplete basis of features.
@@ -333,6 +355,20 @@ class SAETrainer:
             # (BnB NF4 models may produce bfloat16 or non-standard dtypes)
             all_acts = all_acts.float()
 
+            # Massive-activation tokens (hglq: norm up to ~100x the median in
+            # Prime; at layer 21 the worst 1% of tokens made 97% of the error)
+            # are left out of the SAE; the threshold is saved with it so
+            # fidelity() treats them the same way.
+            norm_cut = None
+            if outlier_ratio:
+                norms = all_acts.norm(dim=-1)
+                norm_cut = float(norms.median() * outlier_ratio)
+                keep = norms <= norm_cut
+                logger.info("  layer %d: %d of %d tokens above %.0f (%.0fx median norm) left out",
+                            layer_idx, int((~keep).sum()), n_samples, norm_cut, outlier_ratio)
+                all_acts = all_acts[keep]
+                n_samples = all_acts.shape[0]
+
             # Normalize activations
             mean = all_acts.mean(dim=0)
             std = all_acts.std(dim=0).clamp(min=1e-6)
@@ -340,6 +376,7 @@ class SAETrainer:
 
             # Create SAE in float32
             sae = SparseAutoencoder(hidden_size, num_features, k=top_k).to(dtype=torch.float32, device=self.device)
+            sae._norm_cut = norm_cut
             optimizer = torch.optim.Adam(sae.parameters(), lr=lr)
 
             # Move data to device — ensure contiguous float32, detached from model graph
@@ -436,6 +473,7 @@ class SAETrainer:
                 "hidden_size": sae.hidden_size,
                 "num_features": sae.num_features,
                 "k": sae.k,
+                "norm_cut": getattr(sae, "_norm_cut", None),
                 "labels": self.feature_labels.get(layer_idx, {}),
             }, atlas_dir / f"layer_{layer_idx}.pt")
 
@@ -485,6 +523,7 @@ class SAETrainer:
             # Norm params stay on CPU (analyze_prompt does hs.cpu() - norm)
             sae._norm_mean = checkpoint.get("norm_mean", torch.zeros(checkpoint["hidden_size"])).cpu().float()
             sae._norm_std = checkpoint.get("norm_std", torch.ones(checkpoint["hidden_size"])).cpu().float()
+            sae._norm_cut = checkpoint.get("norm_cut")
             sae = sae.to(self.device).eval()
 
             self.saes[layer_idx] = sae
@@ -517,6 +556,11 @@ class SAETrainer:
             if sae is None or not acts:
                 continue
             x = torch.cat([a.reshape(-1, a.shape[-1]).float().cpu() for a in acts])
+            cut, set_aside = getattr(sae, "_norm_cut", None), 0
+            if cut:
+                keep = x.norm(dim=-1) <= cut
+                set_aside = int((~keep).sum())
+                x = x[keep]
             z = (x - sae._norm_mean) / sae._norm_std
             with torch.no_grad():
                 rebuilt, enc = [], []
@@ -534,6 +578,7 @@ class SAETrainer:
                 "l0": round(float(e.float().sum(dim=-1).mean()), 2),
                 "active": int(e.any(dim=0).sum()), "features": sae.num_features,
                 "drift": round(float(z.mean(dim=0).abs().mean()), 4),
+                "massive_set_aside": set_aside,
             }
         out["mean_fve"] = round(sum(fves) / len(fves), 4) if fves else None
         return out

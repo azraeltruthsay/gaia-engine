@@ -319,7 +319,8 @@ class SAETrainer:
                    epochs: int = 50,
                    batch_size: int = 256,
                    top_k: Optional[int] = None,
-                  outlier_ratio: Optional[float] = None) -> Dict:
+                  outlier_ratio: Optional[float] = None,
+                  keep_on_cpu: bool = True) -> Dict:
         """Train Sparse Autoencoders on recorded activations.
 
         One SAE per layer, each learning an overcomplete basis of features.
@@ -429,7 +430,6 @@ class SAETrainer:
 
             elapsed = time.time() - start
             sae.eval()
-            self.saes[layer_idx] = sae
 
             # Compute final stats, a chunk at a time: encoding every sample at
             # once (114k x 8192 floats, twice with top-k) ran a 16 GB GPU out
@@ -466,6 +466,9 @@ class SAETrainer:
             # Free this layer's GPU copies before the next: on a 16 GB GPU
             # beside a loaded model they built up until the third layer
             # failed (WSL: "CUDA driver error: device not ready").
+            # A finished SAE waits on the CPU (+0.54 GB a layer on the GPU
+            # added up to a failure by layer ~30); readers use its own device.
+            self.saes[layer_idx] = sae.cpu() if keep_on_cpu else sae
             del all_acts_device, all_acts_norm, all_acts, optimizer
             if torch.cuda.is_available() and str(self.device).startswith("cuda"):
                 torch.cuda.empty_cache()
@@ -583,7 +586,7 @@ class SAETrainer:
             with torch.no_grad():
                 rebuilt, enc = [], []
                 for i in range(0, len(z), 1024):
-                    r, e = sae(z[i:i + 1024].to(self.device))
+                    r, e = sae(z[i:i + 1024].to(next(sae.parameters()).device))
                     rebuilt.append(r.float().cpu())
                     enc.append((e > 1e-6).cpu())
                 r, e = torch.cat(rebuilt), torch.cat(enc)
@@ -627,7 +630,7 @@ class SAETrainer:
 
             # Normalize
             hs_norm = (hs.cpu() - sae._norm_mean) / sae._norm_std
-            features = sae.get_feature_activations(hs_norm.to(self.device))
+            features = sae.get_feature_activations(hs_norm.to(next(sae.parameters()).device))
 
         # Top active features
         top = features.topk(top_k)

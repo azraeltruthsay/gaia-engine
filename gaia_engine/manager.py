@@ -417,11 +417,19 @@ class EngineManager:
             if self._cpp_backend is not None:
                 old_model = self.model_path
                 logger.info("Releasing gaia_cpp backend for %s", old_model)
-                # gqqd: what she was holding survives the release
+                # gqqd: what she was holding survives the release. Not while a
+                # generation runs (yj81.1): the save waits for it, and a gear
+                # shift waited 79 s on a background audit for a KV that
+                # carried no content. A running generation finishes on the
+                # released backend; a GPU child's exit ends it.
                 try:
-                    saved = self._cpp_backend.save_continuity()
-                    if saved.get("ok"):
-                        logger.info("Continuity saved: %d tokens -> %s", saved["tokens"], saved["path"])
+                    busy = getattr(self._cpp_backend, "generating", None)
+                    if busy is not None and busy():
+                        logger.info("Continuity not saved: a generation is still running")
+                    else:
+                        saved = self._cpp_backend.save_continuity()
+                        if saved.get("ok"):
+                            logger.info("Continuity saved: %d tokens -> %s", saved["tokens"], saved["path"])
                 except Exception as e:
                     logger.warning("Continuity save failed: %s", e)
                 close = getattr(self._cpp_backend, "close", None)

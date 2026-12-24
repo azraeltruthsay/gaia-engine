@@ -167,3 +167,39 @@ def test_the_flag_is_per_thread():
     t.start()
     t.join()
     assert a._context_prompt == ""
+
+
+def test_release_doesnt_wait_on_a_running_generation(tmp_path, cdir):
+    """yj81.1: a gear shift waited 79 s for a background audit so the release
+    could save a KV that carried nothing. Now it releases at once."""
+    import time
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"m")
+    a = _adapter(str(model))
+    a._last_prompt = "held"
+    m = EngineManager.__new__(EngineManager)
+    m._lock = threading.Lock()
+    m._cpp_backend = a
+    m.model_path = str(model)
+    m.worker_process = None
+    m.worker_port = None
+    m.device = "cpu"
+    m.backend = "cpp"
+    a._request_lock.acquire()   # a generation is running
+    try:
+        assert a.generating()
+        t0 = time.time()
+        out = m.stop_worker()
+        assert out["ok"] and time.time() - t0 < 1.0
+        assert not (cdir / "m.kvstate").exists()
+    finally:
+        a._request_lock.release()
+
+
+def test_generating_counts_slots():
+    a = _adapter()
+    a.slots = 3
+    a._inflight = 0
+    assert not a.generating()
+    a._inflight = 2
+    assert a.generating()

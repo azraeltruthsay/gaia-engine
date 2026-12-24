@@ -548,6 +548,12 @@ class GaiaCppBackendAdapter:
     def _busy(self) -> bool:
         return getattr(self, "slots", 1) > 1 and self._inflight > 0
 
+    def generating(self) -> bool:
+        """Whether a generation is running now, on any slot. Never waits."""
+        if getattr(self, "slots", 1) <= 1:
+            return self._request_lock.locked()
+        return self._inflight > 0
+
     # ── KV cache control (d12t) ───────────────────────────────────────────────
 
     def kv_stats(self) -> dict:

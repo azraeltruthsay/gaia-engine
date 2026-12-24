@@ -205,11 +205,13 @@ def train_weighted(
         bnb_4bit_compute_dtype=torch.bfloat16, bnb_4bit_use_double_quant=True,
     )
     logger.info("Loading model: %s", model_path)
+    from gaia_engine.service_guard import allow_remote_code
+    remote_code = allow_remote_code(model_path)
     model = AutoModelForCausalLM.from_pretrained(
         model_path, quantization_config=bnb_config, device_map="auto",
-        trust_remote_code=True, dtype=torch.bfloat16,
+        trust_remote_code=remote_code, dtype=torch.bfloat16,
     )
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=remote_code)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
     model.eval()

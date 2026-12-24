@@ -379,14 +379,16 @@ def load_moe_offloaded(model_path: str, device: str = "cuda",
     # AutoModelForCausalLM resolves the class (trust_remote_code registration
     # is lazy). AutoModelForCausalLM itself is already imported above.
     from transformers import AutoConfig
-    AutoConfig.from_pretrained(model_path, trust_remote_code=True)
+    from gaia_engine.service_guard import allow_remote_code
+    remote_code = allow_remote_code(model_path)
+    AutoConfig.from_pretrained(model_path, trust_remote_code=remote_code)
 
     # Use AutoModelForCausalLM for inference (resolves to Gemma4ForConditionalGeneration
     # which handles generation correctly). For TRAINING, callers should use
     # Gemma4ForCausalLM directly (text-only, gradient-compatible).
     model = AutoModelForCausalLM.from_pretrained(
         model_path,
-        trust_remote_code=True,
+        trust_remote_code=remote_code,
         dtype=torch.bfloat16,
         low_cpu_mem_usage=True,
         attn_implementation="sdpa",

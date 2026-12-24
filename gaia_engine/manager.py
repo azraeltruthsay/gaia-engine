@@ -39,6 +39,8 @@ from socketserver import ThreadingMixIn
 from urllib.request import Request, urlopen
 from urllib.error import URLError
 
+from gaia_engine import service_guard as _guard
+
 # sy0s: how long a direct /model/swap or /model/unload waits for in-flight
 # inference before killing the worker anyway.
 DRAIN_TIMEOUT_S = float(os.environ.get("GAIA_DRAIN_TIMEOUT_S", "30"))
@@ -453,7 +455,8 @@ class EngineManager:
                     req = Request(
                         f"http://127.0.0.1:{self.worker_port}/cache/persist",
                         data=b'{}',
-                        headers={"Content-Type": "application/json"},
+                        headers={"Content-Type": "application/json",
+                                 **_guard.auth_headers("POST", "/cache/persist")},
                     )
                     with urlopen(req, timeout=30) as resp:
                         result = json.loads(resp.read())
@@ -541,7 +544,8 @@ class EngineManager:
         try:
             endpoint = f"http://127.0.0.1:{port}/device/{target}"
             req = Request(endpoint, method="POST", data=b"",
-                          headers={"Content-Type": "application/json"})
+                          headers={"Content-Type": "application/json",
+                                   **_guard.auth_headers("POST", f"/device/{target}")})
             with urlopen(req, timeout=60) as resp:
                 result = json.loads(resp.read())
 
@@ -706,8 +710,13 @@ class EngineManager:
                 try:
                     req = Request(url, data=body if body else None, method=method)
                     for k, v in headers.items():
-                        if k.lower() not in ("host", "connection", "transfer-encoding"):
+                        if k.lower() not in ("host", "connection", "transfer-encoding",
+                                             _guard.AUTH_HEADER.lower()):
                             req.add_header(k, v)
+                    # The caller was checked here; the worker gets this
+                    # process's own signature (a queued request's would be stale).
+                    for k, v in _guard.auth_headers(method, path).items():
+                        req.add_header(k, v)
 
                     with urlopen(req, timeout=300) as resp:
                         resp_body = resp.read()
@@ -1555,7 +1564,29 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
         raw = self._read_body()
         return json.loads(raw) if raw else {}
 
+    def _peer(self) -> str:
+        return str((getattr(self, "client_address", None) or ("?",))[0])
+
+    def _allowed(self, method: str) -> bool:
+        """The request is signed, or the route is public, or ENGINE_AUTH_MODE
+        is log (see service_guard). Answers 401 itself when not."""
+        ok, _reason = _guard.check_request(method, self.path, getattr(self, "headers", None) or {},
+                                            self._peer())
+        if not ok:
+            self._json({"error": "service authentication required"}, 401)
+        return ok
+
+    def _path_ok(self, kind: str, path) -> bool:
+        """`path` is under `kind`'s roots, or ENGINE_PATH_MODE is log.
+        Answers 403 itself when not."""
+        ok, msg = _guard.check_path(kind, str(path or ""), getattr(self, "path", ""), self._peer())
+        if not ok:
+            self._json({"ok": False, "error": msg}, 403)
+        return ok
+
     def do_GET(self):
+        if not self._allowed("GET"):
+            return
         if self.path == "/health":
             self._json(self.manager.health_response())
         elif self.path == "/status":
@@ -1573,12 +1604,16 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         raw_body = self._read_body()
+        if not self._allowed("POST"):
+            return
 
         if self.path == "/model/load":
             b = json.loads(raw_body) if raw_body else {}
             model_path = b.get("model") or b.get("model_path", "")
             if not model_path:
                 self._json({"ok": False, "error": "model path required"}, 400)
+                return
+            if not self._path_ok("model", model_path):
                 return
             device = b.get("device", "cuda")
             compile_mode = b.get("compile_mode", "reduce-overhead")
@@ -1598,6 +1633,8 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             model_path = b.get("model") or b.get("model_path", "")
             if not model_path:
                 self._json({"ok": False, "error": "model path required"}, 400)
+                return
+            if not self._path_ok("model", model_path):
                 return
             device = b.get("device", "cuda")
             compile_mode = b.get("compile_mode", "reduce-overhead")
@@ -1632,6 +1669,14 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             self._json(result)
 
         else:
+            if self.path == "/adapter/load" and raw_body:
+                try:
+                    b = json.loads(raw_body)
+                except ValueError:
+                    b = {}
+                if isinstance(b, dict) and (b.get("adapter_path") or b.get("path")):
+                    if not self._path_ok("adapter", b.get("adapter_path") or b.get("path")):
+                        return
             # Check if this is a streaming inference request
             is_stream = False
             if self.path in ("/v1/chat/completions", "/v1/completions") and raw_body:
@@ -1690,7 +1735,8 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=300)
             # The route the client asked for (chat or raw completions).
             conn.request("POST", self.path, body=body,
-                         headers={"Content-Type": "application/json"})
+                         headers={"Content-Type": "application/json",
+                                  **_guard.auth_headers("POST", self.path)})
             resp = conn.getresponse()
 
             # Forward headers to client

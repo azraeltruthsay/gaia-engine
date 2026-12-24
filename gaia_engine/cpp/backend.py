@@ -23,6 +23,8 @@ from typing import Iterator, List, Optional, Tuple
 
 import numpy as np
 
+from gaia_engine.prompt_format import safe_role
+
 logger = logging.getLogger("GAIA.CppBackend")
 
 try:
@@ -1155,15 +1157,38 @@ class GaiaCppBackendAdapter:
         return family
 
 
-    def _content(self, content, media: Optional[list]) -> str:
+    def _escaper(self):
+        """The content escaper for this model's vocabulary (prompt_format.
+        ContentEscaper), read once from the GGUF; the family's known tokens
+        when the file can't be read."""
+        esc = getattr(self, "_escaper_cache", None)
+        if esc is None:
+            from gaia_engine.prompt_format import ContentEscaper, gguf_special_tokens
+            marker = getattr(self, "_media_marker", "") or "<__media__>"
+            path = os.path.realpath(self.model_path or "") if getattr(self, "model_path", None) else ""
+            vocab = gguf_special_tokens(path) if path and os.path.isfile(path) else None
+            if vocab:
+                esc = ContentEscaper(vocab[0], vocab[1], marker)
+            else:
+                try:
+                    family = self._family()
+                except Exception:
+                    family = "chatml"
+                esc = ContentEscaper.for_family(family, marker)
+            self._escaper_cache = esc
+        return esc
+
+    def _content(self, content, media: Optional[list], role: str = "user") -> str:
         """A message's content as prompt text. A list of OpenAI-style parts
         (frlp) gives its text parts in order; each image or audio part becomes
         the projector's media marker, with the file's bytes appended to
         `media`, when a projector is loaded and `media` is given. Otherwise
         media parts are left out (they used to reach the prompt as a Python
-        list repr)."""
+        list repr). Text is escaped for `role` (`_escaper`), so it stays text
+        when tokenized; the markers added here are not."""
+        esc = self._escaper()
         if not isinstance(content, list):
-            return "" if content is None else str(content)
+            return esc.escape("" if content is None else str(content), role)
         marker = getattr(self, "_media_marker", "") if media is not None else ""
         out = []
         for part in content:
@@ -1171,7 +1196,7 @@ class GaiaCppBackendAdapter:
                 continue
             ptype = part.get("type", "")
             if ptype == "text":
-                out.append(part.get("text", ""))
+                out.append(esc.escape(part.get("text", ""), role))
                 continue
             data = None
             try:
@@ -1234,11 +1259,14 @@ class GaiaCppBackendAdapter:
         # format's "thinking on" only leaves the empty block out.
         if is_gemma and getattr(self, "_audio_stock", False) and _has_audio(messages):
             from gaia_engine.prompt_format import stock_gemma4
-            messages = [{**m, "content": self._content(m.get("content", ""), media)}
+            messages = [{**m, "role": safe_role(m.get("role", "user")),
+                         "content": self._content(m.get("content", ""), media, m.get("role", "user"))}
                         for m in _audio_last(messages)]
             return stock_gemma4(messages, enable_thinking=bool(enable_thinking and native_thinking))
 
-        messages = [{**m, "content": self._content(m.get("content", ""), media)} for m in messages]
+        messages = [{**m, "role": safe_role(m.get("role", "user")),
+                     "content": self._content(m.get("content", ""), media, m.get("role", "user"))}
+                    for m in messages]
 
         if is_gemma and getattr(self, "prompt_format", "house") == "stock":
             from gaia_engine.prompt_format import stock_gemma4

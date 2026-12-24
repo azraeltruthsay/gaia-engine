@@ -39,6 +39,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 logger = logging.getLogger("GAIA.Engine")
 
 # ── Performance: configurable SAE sample rate ────────────────────────────────
+from gaia_engine import service_guard as _guard
 from gaia_engine.config import SAE_SAMPLE_RATE as _SAE_SAMPLE_RATE
 from gaia_engine.config import SAE_ATLAS_LAYERS as _SAE_ATLAS_LAYERS
 from gaia_engine.config import SAE_ATLAS_PATH as _SAE_ATLAS_PATH
@@ -506,8 +507,45 @@ class ChatFormatter:
             pass
         return "chatml"  # safe default
 
-    def format_message(self, role: str, content: str) -> str:
-        """Format a single message with role tags."""
+    def _escaper(self):
+        """prompt_format.ContentEscaper over this tokenizer's added tokens
+        (special ones as control tokens), or the family's known ones."""
+        esc = getattr(self, "_escaper_cache", None)
+        if esc is None:
+            from gaia_engine.prompt_format import ContentEscaper
+            control, user = [], []
+            try:
+                for tok in dict(getattr(self.tokenizer, "added_tokens_decoder", None) or {}).values():
+                    text = getattr(tok, "content", None)
+                    if isinstance(text, str):
+                        (control if getattr(tok, "special", False) is True else user).append(text)
+            except Exception:
+                control, user = [], []
+            if control or user:
+                esc = ContentEscaper(control, user)
+            else:
+                esc = ContentEscaper.for_family("gemma" if self.family == "gemma4" else "chatml")
+            self._escaper_cache = esc
+        return esc
+
+    def escape(self, content, role: str = "user") -> str:
+        """Message text for `role`, with token spellings kept as text."""
+        return self._escaper().escape("" if content is None else str(content), role)
+
+    def _escape_content(self, content, role: str):
+        if isinstance(content, list):
+            return [{**p, "text": self.escape(p.get("text", ""), role)}
+                    if isinstance(p, dict) and p.get("type") == "text" else p for p in content]
+        return self.escape(content, role)
+
+    def format_message(self, role: str, content: str, raw: bool = False) -> str:
+        """Format a single message with role tags. Content is escaped for the
+        role (prompt_format.ContentEscaper) unless `raw`: the caller escaped
+        its text and added the media tokens itself."""
+        from gaia_engine.prompt_format import safe_role
+        if not raw:
+            content = self.escape(content, role)
+        role = safe_role(role)
         if self.family == "gemma4" and self.prompt_format == "stock":
             role = {"assistant": "model", "developer": "system"}.get(role, role)
             return f"<|turn>{role}\n{content}<turn|>"
@@ -553,6 +591,8 @@ class ChatFormatter:
         """
         if self.family == "gemma4" and self.prompt_format == "stock":
             from gaia_engine.prompt_format import stock_gemma4
+            messages = [{**m, "content": self._escape_content(m.get("content", ""), m.get("role", "user"))}
+                        for m in messages]
             return stock_gemma4(messages, enable_thinking=enable_thinking,
                                 add_generation_prompt=add_generation_prompt)
         parts = []
@@ -844,7 +884,7 @@ class PrefixCache:
             logger.debug("PrefixCache.load_state: file not found: %s", path)
             return False
 
-        state = torch.load(str(save_path), map_location="cpu", weights_only=False)
+        state = torch.load(str(save_path), map_location="cpu", weights_only=True)
 
         # Determine target dtype from the model's parameters
         target_dtype = torch.float32
@@ -1339,21 +1379,24 @@ class GAIAEngine:
             self.has_vision = False
             logger.info("Vision disabled via GAIA_ENGINE_DISABLE_VISION")
 
+        # A model directory's own code runs only from under the model roots.
+        _remote_code = _guard.allow_remote_code(model_path)
+
         # Load tokenizer / processor
         if self.has_vision:
             try:
                 from transformers import AutoProcessor
-                self.processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+                self.processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=_remote_code)
                 self.tokenizer = self.processor.tokenizer
                 logger.info("Vision-language model detected — processor loaded")
             except Exception as e:
                 logger.warning("Failed to load VL processor, falling back to tokenizer: %s", e)
                 self.has_vision = False
                 self.processor = None
-                self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+                self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=_remote_code)
         else:
             self.processor = None
-            self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+            self.tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=_remote_code)
 
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
@@ -1480,7 +1523,7 @@ class GAIAEngine:
                 # Image-Text-to-Text decoder pattern.
                 logger.info("Loading NF4 directly to GPU (skip=%s)...", skip_modules)
                 _nf4_kwargs = dict(
-                    trust_remote_code=True,
+                    trust_remote_code=_remote_code,
                     quantization_config=nf4_config,
                     device_map={"": 0},
                     low_cpu_mem_usage=True,
@@ -1517,20 +1560,20 @@ class GAIAEngine:
                 from transformers import AutoModelForImageTextToText
                 try:
                     self.model = AutoModelForImageTextToText.from_pretrained(
-                        model_path, trust_remote_code=True, dtype=dtype,
+                        model_path, trust_remote_code=_remote_code, dtype=dtype,
                         attn_implementation="sdpa",
                     )
                     logger.info("Loaded as vision-language model")
                 except Exception:
                     from transformers import AutoModel
                     self.model = AutoModel.from_pretrained(
-                        model_path, trust_remote_code=True, dtype=dtype,
+                        model_path, trust_remote_code=_remote_code, dtype=dtype,
                         attn_implementation="sdpa",
                     )
                     logger.info("Loaded as generic model")
             else:
                 self.model = AutoModelForCausalLM.from_pretrained(
-                    model_path, trust_remote_code=True, dtype=dtype,
+                    model_path, trust_remote_code=_remote_code, dtype=dtype,
                     attn_implementation="sdpa",
                 )
 
@@ -1991,7 +2034,7 @@ class GAIAEngine:
                 if not file.exists():
                     logger.warning("SAE atlas %s has no layer %d", path, layer_idx)
                     continue
-                d = torch.load(file, map_location="cpu", weights_only=False)
+                d = torch.load(file, map_location="cpu", weights_only=True)
                 dtype = torch.bfloat16 if self.device == "cuda" else torch.float32
                 atlas[layer_idx] = {k: d[k].to(self.device, dtype=dtype)
                                     for k in ("encoder_weight", "encoder_bias", "norm_mean", "norm_std")}
@@ -2146,7 +2189,7 @@ class GAIAEngine:
             role = msg.get("role", "user")
             content = msg.get("content")
             if isinstance(content, str):
-                content_text = content
+                content_text = self.formatter.escape(content, role)
             elif isinstance(content, list):
                 buf: list[str] = []
                 for part in content:
@@ -2154,7 +2197,7 @@ class GAIAEngine:
                         continue
                     ptype = part.get("type", "")
                     if ptype == "text":
-                        buf.append(part.get("text", ""))
+                        buf.append(self.formatter.escape(part.get("text", ""), role))
                     elif ptype == "audio_url":
                         url = part.get("audio_url", {})
                         if isinstance(url, dict):
@@ -2175,9 +2218,9 @@ class GAIAEngine:
                             logger.warning("Unsupported 'audio' payload type: %s", type(a).__name__)
                 content_text = "".join(buf).strip()
             else:
-                content_text = str(content) if content is not None else ""
+                content_text = self.formatter.escape(content, role)
 
-            text_parts.append(self.formatter.format_message(role, content_text))
+            text_parts.append(self.formatter.format_message(role, content_text, raw=True))
 
         if not audios:
             raise ValueError("_prepare_audio_inputs called but no audio found in messages")
@@ -2246,7 +2289,7 @@ class GAIAEngine:
             content = msg.get("content")
 
             if isinstance(content, str):
-                content_text = content
+                content_text = self.formatter.escape(content, role)
             elif isinstance(content, list):
                 buf: list[str] = []
                 for part in content:
@@ -2254,7 +2297,7 @@ class GAIAEngine:
                         continue
                     ptype = part.get("type", "")
                     if ptype == "text":
-                        buf.append(part.get("text", ""))
+                        buf.append(self.formatter.escape(part.get("text", ""), role))
                     elif ptype == "image" and "image" in part:
                         img = part["image"]
                         if not isinstance(img, Image.Image):
@@ -2281,9 +2324,9 @@ class GAIAEngine:
                         buf.append(image_block)
                 content_text = "".join(buf).strip()
             else:
-                content_text = str(content) if content is not None else ""
+                content_text = self.formatter.escape(content, role)
 
-            text_parts.append(self.formatter.format_message(role, content_text))
+            text_parts.append(self.formatter.format_message(role, content_text, raw=True))
 
         if not images:
             raise ValueError("_prepare_vision_inputs called but no images found in messages")
@@ -3273,7 +3316,29 @@ class EngineHandler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", 0))
         return json.loads(self.rfile.read(n)) if n else {}
 
+    def _peer(self) -> str:
+        return str((getattr(self, "client_address", None) or ("?",))[0])
+
+    def _allowed(self, method: str) -> bool:
+        """The request is signed, or the route is public, or ENGINE_AUTH_MODE
+        is log (see service_guard). Answers 401 itself when not."""
+        ok, _reason = _guard.check_request(method, self.path, getattr(self, "headers", None) or {},
+                                            self._peer())
+        if not ok:
+            self._json({"error": "service authentication required"}, 401)
+        return ok
+
+    def _path_ok(self, kind: str, path: str) -> bool:
+        """`path` is under `kind`'s roots, or ENGINE_PATH_MODE is log.
+        Answers 403 itself when not."""
+        ok, msg = _guard.check_path(kind, path, getattr(self, "path", ""), self._peer())
+        if not ok:
+            self._json({"ok": False, "error": msg}, 403)
+        return ok
+
     def do_GET(self):
+        if not self._allowed("GET"):
+            return
         if self.path == "/health":
             loaded = _engine is not None and _engine.model is not None
             vram = 0
@@ -3405,6 +3470,8 @@ class EngineHandler(BaseHTTPRequestHandler):
             self._json({"error": f"unknown action: {action}"}, 400)
 
     def do_POST(self):
+        if not self._allowed("POST"):
+            return
         if self.path == "/v1/chat/completions":
             try:
                 b = self._body()
@@ -3499,12 +3566,16 @@ class EngineHandler(BaseHTTPRequestHandler):
         elif self.path == "/cache/save":
             b = self._body()
             save_path = b.get("path", "/shared/kvcache/prefix_state.pt")
+            if not self._path_ok("cache", save_path):
+                return
             ok = _engine.prefix_cache.save_state(save_path)
             self._json({"ok": ok, "path": save_path,
                          "prefix_tokens": _engine.prefix_cache._cached_len})
         elif self.path == "/cache/load":
             b = self._body()
             load_path = b.get("path", "/shared/kvcache/prefix_state.pt")
+            if not self._path_ok("cache", load_path):
+                return
             ok = _engine.prefix_cache.load_state(load_path)
             self._json({"ok": ok, "path": load_path,
                          "prefix_tokens": _engine.prefix_cache._cached_len if ok else 0})
@@ -3604,7 +3675,7 @@ class EngineHandler(BaseHTTPRequestHandler):
             path = b.get("path", "")
             if not name or not path:
                 self._json({"ok": False, "error": "name and path required"}, 400)
-            else:
+            elif self._path_ok("adapter", path):
                 self._json(_engine.load_adapter(name, path))
         elif self.path == "/adapter/unload":
             b = self._body()
@@ -3755,6 +3826,8 @@ class EngineHandler(BaseHTTPRequestHandler):
             if not new_path:
                 self._json({"ok": False, "error": "model path required"}, 400)
                 return
+            if not self._path_ok("model", new_path):
+                return
             device = b.get("device", "cuda")
             compile_mode = b.get("compile_mode", "reduce-overhead")
 
@@ -3781,6 +3854,8 @@ class EngineHandler(BaseHTTPRequestHandler):
             new_path = b.get("model") or b.get("model_path", "")
             if not new_path:
                 self._json({"ok": False, "error": "model path required"}, 400)
+                return
+            if not self._path_ok("model", new_path):
                 return
             if _engine is not None and _engine.model is not None:
                 self._json({"ok": False, "error": "model already loaded — unload first or use /model/swap"}, 409)

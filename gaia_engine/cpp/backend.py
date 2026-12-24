@@ -291,6 +291,45 @@ def _route_label(detections: list) -> tuple:
     return "mixed", f"{len(detections)} clips, no kind holds 2/3 ({parts})"
 
 
+# yj81.1: the session this thread is generating for, so abort_request(session)
+# stops that conversation's reply and nobody else's.
+_req_tag = threading.local()
+
+
+def _session_tagged(method):
+    """Bind the method's session_id to the generations it starts."""
+    import functools
+    import inspect
+    sig = inspect.signature(method)
+
+    @functools.wraps(method)
+    def run(self, *args, **kwargs):
+        try:
+            sid = str(sig.bind(self, *args, **kwargs).arguments.get("session_id") or "")
+        except TypeError:
+            sid = ""
+        prev = getattr(_req_tag, "tag", "")
+        _req_tag.tag = sid
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            _req_tag.tag = prev
+    return run
+
+
+def _native_call(fn, *args, **kwargs):
+    """fn(*args), with this thread's session bound to the generation it starts."""
+    tag = getattr(_req_tag, "tag", "")
+    bind = getattr(getattr(fn, "__self__", None), "bind_request", None) if tag else None
+    if bind is None:
+        return fn(*args, **kwargs)
+    bind(tag)
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        bind("")   # a call that failed before starting leaves no tag behind
+
+
 def _finish_reason(result) -> str:
     """'abort' when abort_generation() cut the reply short (yj81.1), so a
     caller can tell a partial reply from a finished one."""
@@ -590,16 +629,20 @@ class GaiaCppBackendAdapter:
             return self._request_lock.locked()
         return self._inflight > 0
 
-    def abort(self) -> bool:
-        """yj81.1: stop every generation in flight; each ends with what it
-        has (marked aborted), queued ones fail, and a reply cut short leaves
-        no KV to reuse. False when nothing ran or the extension predates it."""
-        native = getattr(getattr(self, "_backend", None), "abort_generation", None)
-        if native is None:
-            return False
-        stopped = bool(native())
+    def abort(self, session_id: str = "") -> bool:
+        """yj81.1: stop the generations serving `session_id`, or with none
+        given every generation in flight. Each ends with what it has (marked
+        aborted), queued ones fail, and a reply cut short leaves no KV to
+        reuse. False when nothing was stopped or the extension predates it."""
+        b = getattr(self, "_backend", None)
+        if session_id:
+            native = getattr(b, "abort_request", None)
+            stopped = bool(native(session_id)) if native is not None else False
+        else:
+            native = getattr(b, "abort_generation", None)
+            stopped = bool(native()) if native is not None else False
         if stopped:
-            logger.warning("gaia_cpp: generation aborted")
+            logger.warning("gaia_cpp: generation aborted%s", f" for {session_id}" if session_id else "")
         return stopped
 
     # ── KV cache control (d12t) ───────────────────────────────────────────────
@@ -731,13 +774,13 @@ class GaiaCppBackendAdapter:
         """Call a generate function with the repetition penalty (frlp) as its
         last argument; an extension built before it takes one argument fewer."""
         if repetition_penalty == 1.0:
-            return fn(*args)
+            return _native_call(fn, *args)
         try:
-            return fn(*args, repetition_penalty)
+            return _native_call(fn, *args, repetition_penalty)
         except TypeError as e:
             if "incompatible function arguments" not in str(e):
                 raise
-            return fn(*args)
+            return _native_call(fn, *args)
 
     # ── A thought with a budget (995m.2) ──────────────────────────────────────
 
@@ -778,6 +821,7 @@ class GaiaCppBackendAdapter:
 
     # ── Streaming generation ──────────────────────────────────────────────────
 
+    @_session_tagged
     def stream_to_writer(
         self,
         messages: list,
@@ -888,6 +932,7 @@ class GaiaCppBackendAdapter:
         )
         yield from chunks
 
+    @_session_tagged
     def generate_json(
         self,
         messages: list,
@@ -1173,8 +1218,8 @@ class GaiaCppBackendAdapter:
             ear = getattr(self, "_ear_id", -1)
         if ear is None or ear is False or int(ear) < 0:
             return self._call(self._backend.generate_media, repetition_penalty, *args)
-        return self._backend.generate_media(*args, repetition_penalty,
-                                            lora_extra=int(ear), lora_extra_scale=1.0)
+        return _native_call(self._backend.generate_media, *args, repetition_penalty,
+                            lora_extra=int(ear), lora_extra_scale=1.0)
 
     # ── Prompt formatting ─────────────────────────────────────────────────────
 

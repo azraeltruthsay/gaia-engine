@@ -322,6 +322,7 @@ public:
             return _generate_batched(prompt, nullptr, max_tokens, temperature, top_p, top_k,
                                      capture_hidden, repeat_penalty);
         ExclusiveLock lock(this);
+        CurFlag cur(this);
         repeat_penalty_ = repeat_penalty;
         GenerateResult r = _generate_impl(prompt, nullptr, max_tokens, temperature, top_p, top_k, capture_hidden);
         r.text.resize(gaia_utf8_complete_len(r.text));
@@ -349,6 +350,7 @@ public:
             return _generate_batched(prompt, token_callback, max_tokens, temperature, top_p, top_k,
                                      capture_hidden, repeat_penalty);
         ExclusiveLock lock(this);
+        CurFlag cur(this);
         repeat_penalty_ = repeat_penalty;
         GaiaUtf8Stream out{token_callback, {}};
         auto cb = token_callback ? std::function<void(const std::string&)>(
@@ -577,6 +579,7 @@ public:
     ) {
         Running running(this);
         ExclusiveLock lock(this);
+        CurFlag cur(this);
         repeat_penalty_ = repeat_penalty;
         if (!mtmd_) throw std::runtime_error("no projector loaded (load_mmproj)");
 
@@ -841,18 +844,61 @@ private:
     // CPU backend; on the GPU the loops' checks stop it). It is only set while
     // something runs, and the last generation to end clears it, so a stale
     // abort never stops the next request.
+    //
+    // abort_request(tag) stops only the generations bound to that tag (the
+    // session they serve): bind_request(tag) on a thread tags the next
+    // generation started on it, so one person's "stop" doesn't end another's
+    // reply or her own background work on the other slots.
+    using Flag = std::shared_ptr<std::atomic<bool>>;
+    struct SlotReq;
     std::atomic<int> running_{0};
     std::atomic<bool> abort_{false};
     std::atomic<long long> stat_aborted_{0};
+    std::mutex tags_mtx_;
+    std::unordered_multimap<std::string, Flag> tags_;
+    std::atomic<std::atomic<bool>*> cur_flag_{nullptr};   // the exclusive request's own flag
+    inline static thread_local std::string tl_tag_;
+    inline static thread_local Flag tl_flag_;
     struct Running {
         LlamaCppBackend* b;
-        explicit Running(LlamaCppBackend* backend) : b(backend) { b->running_.fetch_add(1); }
-        ~Running() { if (b->running_.fetch_sub(1) == 1) b->abort_.store(false); }
+        std::string tag;
+        Flag flag, prev;
+        explicit Running(LlamaCppBackend* backend) : b(backend) {
+            b->running_.fetch_add(1);
+            tag.swap(tl_tag_);
+            if (!tag.empty()) {
+                flag = std::make_shared<std::atomic<bool>>(false);
+                std::lock_guard<std::mutex> lk(b->tags_mtx_);
+                b->tags_.emplace(tag, flag);
+            }
+            prev = tl_flag_;
+            tl_flag_ = flag;
+        }
+        ~Running() {
+            tl_flag_ = prev;
+            if (flag) {
+                std::lock_guard<std::mutex> lk(b->tags_mtx_);
+                auto range = b->tags_.equal_range(tag);
+                for (auto it = range.first; it != range.second; ++it)
+                    if (it->second == flag) { b->tags_.erase(it); break; }
+            }
+            if (b->running_.fetch_sub(1) == 1) b->abort_.store(false);
+        }
     };
-    static bool _abort_cb(void* p) {
-        return static_cast<LlamaCppBackend*>(p)->abort_.load(std::memory_order_relaxed);
+    // Held with the exclusive lock: this request's flag is the one to check.
+    struct CurFlag {
+        LlamaCppBackend* b;
+        explicit CurFlag(LlamaCppBackend* backend) : b(backend) { b->cur_flag_.store(tl_flag_.get()); }
+        ~CurFlag() { b->cur_flag_.store(nullptr); }
+    };
+    bool _aborting_all() const { return abort_.load(std::memory_order_relaxed); }
+    bool _aborting() const {
+        if (_aborting_all()) return true;
+        auto* f = cur_flag_.load(std::memory_order_relaxed);
+        return f && f->load(std::memory_order_relaxed);
     }
-    bool _aborting() const { return abort_.load(std::memory_order_relaxed); }
+    static bool _abort_cb(void* p) { return static_cast<LlamaCppBackend*>(p)->_aborting(); }
+    static bool _flagged(const std::shared_ptr<SlotReq>& r) { return r->flag && r->flag->load(); }
 
   public:
     // Stop every generation in flight; false when none was running.
@@ -862,6 +908,20 @@ private:
         ++stat_aborted_;
         return true;
     }
+    // Stop the generations bound to `tag`; how many were stopped.
+    int abort_request(const std::string& tag) {
+        if (tag.empty()) return 0;
+        int n = 0;
+        std::lock_guard<std::mutex> lk(tags_mtx_);
+        auto range = tags_.equal_range(tag);
+        for (auto it = range.first; it != range.second; ++it) {
+            if (!it->second->exchange(true)) ++n;
+        }
+        stat_aborted_ += n;
+        return n;
+    }
+    // Tag the next generation started on this thread ("" clears it).
+    static void bind_request(const std::string& tag) { tl_tag_ = tag; }
     bool generating() const { return running_.load() > 0; }
 
   private:
@@ -1017,6 +1077,7 @@ private:
         std::string text;
         std::unordered_map<int, std::vector<float>> hidden;
         std::vector<llama_token> draft;   // this step's MTP draft (995m.8)
+        Flag flag;                        // set by abort_request(its tag)
     };
     struct Slot {
         std::vector<llama_token> kv;   // tokens in this sequence's KV
@@ -1103,6 +1164,7 @@ private:
         r->top_k = top_k;
         r->penalty = repeat_penalty;
         r->capture = capture_hidden && !capture_state_.capture_layers.empty();
+        r->flag = tl_flag_;
         if (r->prompt.empty()) return r->result;
         {
             std::lock_guard<std::mutex> lk(sched_mtx_);
@@ -1253,7 +1315,28 @@ private:
         struct Fed { std::shared_ptr<SlotReq> r; int n; bool tok; };  // n prompt tokens, or the sampled token
 
         for (;;) {
-            if (_aborting()) {
+            // abort_request: only the flagged requests end, with what they have.
+            for (auto it = active.begin(); it != active.end();) {
+                if (!_flagged(*it)) { ++it; continue; }
+                auto r = *it;
+                llama_memory_seq_rm(mem, r->slot + 1, -1, -1);
+                slots_[static_cast<size_t>(r->slot)].kv.clear();
+                r->result.aborted = true;
+                _finish(r);
+                it = active.erase(it);
+            }
+            {
+                std::vector<std::shared_ptr<SlotReq>> dropped;
+                {
+                    std::lock_guard<std::mutex> lk(sched_mtx_);
+                    for (auto it = pending_.begin(); it != pending_.end();) {
+                        if (_flagged(*it)) { dropped.push_back(*it); it = pending_.erase(it); }
+                        else ++it;
+                    }
+                }
+                for (auto& r : dropped) _finish(r, "generation aborted", /*counted=*/false);
+            }
+            if (_aborting_all()) {
                 // Every request ends with what it has; the queued ones aren't started.
                 for (auto& r : active) {
                     Slot& sl = slots_[static_cast<size_t>(r->slot)];
@@ -1373,7 +1456,7 @@ private:
                     Slot& sl = slots_[static_cast<size_t>(r->slot)];
                     llama_memory_seq_rm(mem, r->slot + 1, -1, -1);
                     sl.kv.clear();
-                    r->result.aborted = _aborting();
+                    r->result.aborted = _aborting_all() || _flagged(r);
                     _finish(r);
                 }
                 active.clear();
@@ -2127,6 +2210,8 @@ PYBIND11_MODULE(gaia_cpp, m) {
         .def("kv_stats",           &LlamaCppBackend::kv_stats)
         // yj81.1: stop every generation in flight (never waits)
         .def("abort_generation",   &LlamaCppBackend::abort_generation)
+        .def("abort_request",      &LlamaCppBackend::abort_request, py::arg("tag"))
+        .def_static("bind_request", &LlamaCppBackend::bind_request, py::arg("tag"))
         .def("generating",         &LlamaCppBackend::generating)
         // ojwf: MTP speculative decoding
         .def("enable_mtp",         &LlamaCppBackend::enable_mtp,

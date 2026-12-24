@@ -121,3 +121,51 @@ def test_an_aborted_reply_says_so():
     assert backend._finish_reason(SimpleNamespace(aborted=True)) == "abort"
     assert backend._finish_reason(SimpleNamespace(aborted=False)) == "stop"
     assert backend._finish_reason(object()) == "stop"   # an extension built before abort
+
+
+class TaggedNative(FakeNative):
+    def __init__(self):
+        super().__init__()
+        self.bound, self.seen, self.stopped = [], [], []
+
+    def bind_request(self, tag):
+        self.bound.append(tag)
+
+    def generate(self, *args):
+        self.seen.append(self.bound[-1] if self.bound else "")
+        return "ok"
+
+    def abort_request(self, tag):
+        self.stopped.append(tag)
+        return 1 if tag == "discord_dm_1" else 0
+
+
+def test_a_generation_is_bound_to_its_session():
+    n = TaggedNative()
+
+    class A:
+        _backend = n
+
+        @backend._session_tagged
+        def generate_json(self, messages, session_id=""):
+            return backend._native_call(self._backend.generate, "p")
+
+    assert A().generate_json([], session_id="discord_dm_1") == "ok"
+    assert n.seen == ["discord_dm_1"] and n.bound[-1] == ""   # cleared after
+    A().generate_json([])                                      # no session: nothing bound
+    assert n.seen == ["discord_dm_1", ""] and len(n.bound) == 2   # and no new bind
+
+
+def test_abort_by_session_stops_only_that_one():
+    n = TaggedNative()
+    a = _adapter(n)
+    assert a.abort("discord_dm_1") is True
+    assert a.abort("discord_dm_2") is False
+    assert n.stopped == ["discord_dm_1", "discord_dm_2"] and n.aborts == 0
+
+
+def test_manager_route_passes_the_session():
+    n = TaggedNative()
+    m = _manager(_adapter(n))
+    assert m.abort_inference("discord_dm_1")["aborted"] is True
+    assert n.stopped == ["discord_dm_1"]

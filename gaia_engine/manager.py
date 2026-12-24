@@ -607,15 +607,16 @@ class EngineManager:
         threading.Thread(target=_run, name="respawn-wedged-worker", daemon=True).start()
         return True
 
-    def abort_inference(self) -> dict:
-        """yj81.1: stop every generation in flight without unloading the model
-        (gaia_cpp). Each ends with what it has; queued requests fail."""
+    def abort_inference(self, session_id: str = "") -> dict:
+        """yj81.1: stop the generations serving `session_id` (every one in
+        flight when none is given) without unloading the model (gaia_cpp).
+        Each ends with what it has; queued requests fail."""
         backend = self._cpp_backend
         abort = getattr(backend, "abort", None) if backend is not None else None
         if abort is None:
             return {"ok": False, "error": "abort needs the gaia_cpp backend (use /inference/cancel)"}
         try:
-            stopped = bool(abort())
+            stopped = bool(abort(session_id) if session_id else abort())
         except Exception as e:
             return {"ok": False, "error": str(e)}
         return {"ok": True, "aborted": stopped,
@@ -1682,7 +1683,8 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
             self._json(self.manager.resume())
 
         elif self.path == "/inference/abort":
-            self._json(self.manager.abort_inference())
+            b = json.loads(raw_body) if raw_body else {}
+            self._json(self.manager.abort_inference(str(b.get("session_id") or "")))
 
         elif self.path == "/inference/cancel":
             # Cancel active generation — kill worker and respawn

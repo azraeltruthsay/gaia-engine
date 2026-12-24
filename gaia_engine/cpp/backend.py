@@ -23,6 +23,8 @@ from typing import Iterator, List, Optional, Tuple
 
 import numpy as np
 
+from gaia_engine.config import ACTIVATION_STREAM_PATH as _ACTIVATION_STREAM_PATH
+from gaia_engine.config import SAE_SAMPLE_RATE as _SAE_SAMPLE_RATE
 from gaia_engine.prompt_format import safe_role
 
 logger = logging.getLogger("GAIA.CppBackend")
@@ -37,10 +39,6 @@ except ImportError:
 
 def is_available() -> bool:
     return _CPP_AVAILABLE
-
-
-from gaia_engine.config import SAE_SAMPLE_RATE as _SAE_SAMPLE_RATE
-from gaia_engine.config import ACTIVATION_STREAM_PATH as _ACTIVATION_STREAM_PATH
 
 
 def _snapshot_from_hidden_states(hidden_states: dict) -> dict:
@@ -291,6 +289,12 @@ def _route_label(detections: list) -> tuple:
         return label, f"{len(detections)} clips, {label} {share:.0%} of the audio"
     parts = ", ".join(f"{k} {v / total:.0%}" for k, v in sorted(dur.items(), key=lambda kv: -kv[1]))
     return "mixed", f"{len(detections)} clips, no kind holds 2/3 ({parts})"
+
+
+def _finish_reason(result) -> str:
+    """'abort' when abort_generation() cut the reply short (yj81.1), so a
+    caller can tell a partial reply from a finished one."""
+    return "abort" if getattr(result, "aborted", False) else "stop"
 
 
 class GaiaCppBackendAdapter:
@@ -854,7 +858,7 @@ class GaiaCppBackendAdapter:
                 "object":  "chat.completion.chunk",
                 "choices": [{
                     "delta":         {},
-                    "finish_reason": "stop",
+                    "finish_reason": _finish_reason(result),
                     "message":       {"role": "assistant", "content": final_text},
                 }],
                 "usage": {
@@ -949,7 +953,7 @@ class GaiaCppBackendAdapter:
                 "index":         0,
                 "message":       {"role": "assistant", "content": text,
                                   **({"reasoning_content": thought} if thought is not None else {})},
-                "finish_reason": "stop",
+                "finish_reason": _finish_reason(result),
             }],
             "usage": {
                 "prompt_tokens":     p_tok,
@@ -1019,7 +1023,7 @@ class GaiaCppBackendAdapter:
         return {
             "id":      f"cmpl-{uuid.uuid4().hex[:8]}",
             "object":  "text_completion",
-            "choices": [{"index": 0, "text": result.text, "finish_reason": "stop"}],
+            "choices": [{"index": 0, "text": result.text, "finish_reason": _finish_reason(result)}],
             "usage": {
                 "prompt_tokens":     result.prompt_tokens,
                 "completion_tokens": result.completion_tokens,
@@ -1043,7 +1047,7 @@ class GaiaCppBackendAdapter:
         self._log_reuse(result)
         if write_fn is not None:
             final = {"id": gen_id, "object": "text_completion",
-                     "choices": [{"index": 0, "text": "", "finish_reason": "stop"}],
+                     "choices": [{"index": 0, "text": "", "finish_reason": _finish_reason(result)}],
                      "usage": {"prompt_tokens": result.prompt_tokens,
                                "completion_tokens": result.completion_tokens}}
             write_fn(f"data: {json.dumps(final)}\n\n".encode())

@@ -114,3 +114,10 @@ def test_runaway_limit_aborts(monkeypatch):
     with a._generation():
         time.sleep(0.4)
     assert n.aborts == 1
+
+
+def test_an_aborted_reply_says_so():
+    from types import SimpleNamespace
+    assert backend._finish_reason(SimpleNamespace(aborted=True)) == "abort"
+    assert backend._finish_reason(SimpleNamespace(aborted=False)) == "stop"
+    assert backend._finish_reason(object()) == "stop"   # an extension built before abort

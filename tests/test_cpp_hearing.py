@@ -145,7 +145,8 @@ def _wired(ear):
     return a
 
 
-def test_ear_only_on_audio_requests():
+def test_ear_only_on_audio_requests(monkeypatch):
+    monkeypatch.setenv("GAIA_AUDIO_DETECT", "0")   # f06d381's behaviour: no detector
     a = _wired(ear=0)
     image = [{"role": "user", "content": [{"type": "text", "text": "What?"}, _image()]}]
     a.generate_json(AUDIO_MSGS, max_tokens=4, temperature=0.0)
@@ -190,6 +191,8 @@ def test_load_ear_needs_the_newer_extension(tmp_path, monkeypatch):
     new._backend = types.SimpleNamespace(load_lora_standby=lambda p: loaded.append(p) or 0)
     new._load_ear("ear_v1")
     assert new._ear_id == 0 and loaded == [str(d / "adapter.gguf")]
+    monkeypatch.delenv("GAIA_AUDIO_EARS", raising=False)
+    monkeypatch.delenv("GAIA_AUDIO_ADAPTER", raising=False)
     assert new._hearing_health() == {}  # no env set: health unchanged
     monkeypatch.setenv("GAIA_AUDIO_ADAPTER", "ear_v1")
     assert new._hearing_health()["hearing"]["ear_adapter"] == str(d / "adapter.gguf")
@@ -221,3 +224,132 @@ def test_ear_kv_never_shared_with_text_requests():
     assert lock_at < restore_at < attach_at < clear_at   # restored before the lock goes
     # The ear is attached nowhere else.
     assert src.count("standby_lora_[") == 1
+
+
+# ── idr0.7.2: ears by kind of sound ──────────────────────────────────────────
+
+import sys  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(__file__))
+import _synth_audio as sa  # noqa: E402
+
+
+def _clip_msgs(*clips):
+    parts = [{"type": "input_audio", "input_audio": {"data": base64.b64encode(c).decode(), "format": "wav"}}
+             for c in clips]
+    return [{"role": "user", "content": parts + [{"type": "text", "text": "What do you hear?"}]}]
+
+
+SPEECH = sa.wav_bytes(sa.speechlike(seed=2))
+TONE = sa.wav_bytes(sa.tone())
+NOISE = sa.wav_bytes(sa.noise())
+MELODY = sa.wav_bytes(sa.melody())
+QUIET = sa.wav_bytes(sa.silence())
+
+
+def _routed(ears):
+    a = _wired(ear=ears.get("speech", -1))
+    a._ears = dict(ears)
+    a._ear_paths = {k: f"/models/lora_adapters/{k}_ear/adapter.gguf" for k in ears}
+    return a
+
+
+def test_parse_ears_map_and_alias():
+    assert backend._parse_ears("speech=ear_v1, music=/m/music_ear ") == {"speech": "ear_v1", "music": "/m/music_ear"}
+    assert backend._parse_ears("", "ear_v1") == {"speech": "ear_v1"}               # alias
+    assert backend._parse_ears("music=m", "ear_v1") == {"music": "m", "speech": "ear_v1"}
+    assert backend._parse_ears("speech=a", "b") == {"speech": "a"}                 # explicit wins
+    assert backend._parse_ears("voice=x,speech=,=y,junk", "") == {}                # all ignored
+    assert backend._parse_ears("", "") == {}
+
+
+def test_route_label_majority_or_mixed():
+    D = lambda lab, s: types.SimpleNamespace(label=lab, duration_s=s)  # noqa: E731
+    assert backend._route_label([]) == ("other", "no decodable audio")
+    assert backend._route_label([D("music", 3)])[0] == "music"
+    assert backend._route_label([D("speech", 8), D("other", 2)])[0] == "speech"
+    lab, why = backend._route_label([D("speech", 5), D("other", 5)])
+    assert lab == "mixed" and "speech 50%" in why
+
+
+def test_speech_ear_only_for_speech():
+    a = _routed({"speech": 0})
+    assert a._wants_ear(_clip_msgs(SPEECH)) == 0
+    for clip in (TONE, NOISE, MELODY, QUIET, b"RIFF....WAVEfake"):
+        assert a._wants_ear(_clip_msgs(clip)) == -1
+    assert a._wants_ear(TEXT_MSGS) == -1
+
+
+def test_each_label_gets_its_own_ear_and_unmapped_get_none():
+    a = _routed({"speech": 0, "music": 1})
+    assert a._wants_ear(_clip_msgs(MELODY)) == 1
+    assert a._wants_ear(_clip_msgs(SPEECH)) == 0
+    assert a._wants_ear(_clip_msgs(NOISE)) == -1
+    a = _routed({"music": 1})              # no speech ear: speech hears without one
+    assert a._wants_ear(_clip_msgs(SPEECH)) == -1
+
+
+def test_several_clips_majority_by_duration_or_none():
+    a = _routed({"speech": 0})
+    long_speech = sa.wav_bytes(sa.speechlike(d=9, seed=5))
+    short_tone = sa.wav_bytes(sa.tone(d=1.5))
+    assert a._wants_ear(_clip_msgs(long_speech, short_tone)) == 0
+    assert a._wants_ear(_clip_msgs(SPEECH, NOISE)) == -1           # 6 s vs 5 s: mixed
+    assert a._hearing_stats["mixed"] == 1
+
+
+def test_generate_attaches_the_routed_ear():
+    a = _routed({"speech": 0, "music": 3})
+    a.generate_json(_clip_msgs(SPEECH), max_tokens=4, temperature=0.0)
+    a.generate_json(_clip_msgs(MELODY), max_tokens=4, temperature=0.0)
+    a.generate_json(_clip_msgs(TONE), max_tokens=4, temperature=0.0)
+    a.stream_to_writer(_clip_msgs(SPEECH), max_tokens=4, write_fn=lambda b: None)
+    assert [c[:2] for c in a._backend.calls] == [("media", 0), ("media", 3), ("media", -1), ("media", 0)]
+
+
+def test_detector_off_puts_the_speech_ear_on_every_clip(monkeypatch):
+    monkeypatch.setenv("GAIA_AUDIO_DETECT", "0")
+    a = _routed({"speech": 0, "music": 1})
+    assert a._wants_ear(_clip_msgs(TONE)) == 0
+
+
+def test_no_ear_configured_never_runs_the_detector(monkeypatch):
+    from gaia_engine import audio_detect
+
+    def boom(*a, **k):
+        raise AssertionError("detector ran with no ear configured")
+    monkeypatch.setattr(audio_detect, "classify_audio", boom)
+    monkeypatch.delenv("GAIA_AUDIO_EARS", raising=False)
+    monkeypatch.delenv("GAIA_AUDIO_ADAPTER", raising=False)
+    a = _wired(ear=-1)
+    a._audio_stock = False
+    a.generate_json(_clip_msgs(SPEECH), max_tokens=4, temperature=0.0, repetition_penalty=1.1)
+    assert a._backend.calls[0][:2] == ("media", -1)
+    assert a._hearing_health() == {}
+
+
+def test_health_counts_labels_and_ears(monkeypatch):
+    monkeypatch.setenv("GAIA_AUDIO_EARS", "speech=speech_ear")
+    a = _routed({"speech": 0})
+    for clip in (SPEECH, SPEECH, TONE, QUIET):
+        a._wants_ear(_clip_msgs(clip))
+    h = a._hearing_health()["hearing"]
+    assert h["ears"] == {"speech": "/models/lora_adapters/speech_ear/adapter.gguf"}
+    assert h["detector"] is True
+    r = h["routing"]
+    assert r["labels"] == {"speech": 2, "other": 1, "silence": 1}
+    assert r["ears"] == {"speech": 2} and r["no_ear"] == 2
+    assert r["last"]["label"] == "silence" and r["last"]["ear"] is None
+
+
+def test_two_labels_one_file_share_one_load(tmp_path):
+    d = tmp_path / "ear"
+    d.mkdir()
+    (d / "adapter.gguf").write_bytes(b"GGUF")
+    loaded = []
+    a = _adapter()
+    a._backend = types.SimpleNamespace(load_lora_standby=lambda p: loaded.append(p) or 7)
+    a._load_ear(str(d), "speech")
+    a._load_ear(str(d), "music")
+    assert loaded == [str(d / "adapter.gguf")] and a._ears == {"speech": 7, "music": 7}
+    assert a._ear_id == 7

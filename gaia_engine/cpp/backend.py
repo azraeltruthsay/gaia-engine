@@ -205,6 +205,92 @@ def _resolve_adapter_file(spec: str) -> str:
     return ""
 
 
+# ── Ears by kind of sound (idr0.7.2) ─────────────────────────────────────────
+# The speech ear halves her transcription error but makes her hear speech in
+# a dog, rain or a tone. So each audio request is first classified
+# (gaia_engine.audio_detect: speech / music / other / silence) and gets the
+# ear mapped to that kind, or none. GAIA_AUDIO_EARS="speech=<name|dir|file>
+# [,music=...]"; GAIA_AUDIO_ADAPTER is the same as speech=<it>.
+# GAIA_AUDIO_DETECT=0 skips the detector: the speech ear on every audio
+# request, as f06d381 did (for A/B runs).
+
+_EAR_LABELS = ("speech", "music", "other", "silence")
+_MAJORITY = 2.0 / 3.0   # several clips: one kind must hold 2/3 of the audio
+
+
+def _parse_ears(ears: str, alias: str = "") -> dict:
+    """GAIA_AUDIO_EARS (+ GAIA_AUDIO_ADAPTER as speech=) -> {label: spec}.
+    Unknown labels and empty entries are skipped with a warning; an explicit
+    speech= in GAIA_AUDIO_EARS wins over the alias."""
+    out: dict = {}
+    for item in (ears or "").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        label, sep, spec = item.partition("=")
+        label, spec = label.strip().lower(), spec.strip()
+        if not sep or label not in _EAR_LABELS or not spec:
+            logger.warning("gaia_cpp: GAIA_AUDIO_EARS entry %r ignored (want <label>=<adapter>, "
+                           "label one of %s)", item, ", ".join(_EAR_LABELS))
+            continue
+        out[label] = spec
+    alias = (alias or "").strip()
+    if alias:
+        if "speech" in out and out["speech"] != alias:
+            logger.warning("gaia_cpp: GAIA_AUDIO_ADAPTER=%r ignored: GAIA_AUDIO_EARS names speech=%r",
+                           alias, out["speech"])
+        out.setdefault("speech", alias)
+    return out
+
+
+def _ears_configured() -> bool:
+    return bool(os.environ.get("GAIA_AUDIO_EARS", "").strip() or os.environ.get("GAIA_AUDIO_ADAPTER", "").strip())
+
+
+def _detect_enabled() -> bool:
+    return os.environ.get("GAIA_AUDIO_DETECT", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _audio_clips(messages) -> list:
+    """Bytes of every audio part, in order (undecodable parts skipped)."""
+    clips = []
+    for m in messages or ():
+        content = m.get("content") if isinstance(m, dict) else None
+        if not isinstance(content, list):
+            continue
+        for p in content:
+            if _is_audio_part(p):
+                try:
+                    data = _media_bytes(p)
+                except Exception:   # noqa: BLE001 - a bad part hears nothing here
+                    data = None
+                if data:
+                    clips.append(data)
+    return clips
+
+
+def _route_label(detections: list) -> tuple:
+    """(label, reason) for a request's clips: the one clip's label, or the
+    label holding >= 2/3 of the audio by duration; 'mixed' (no ear) if none
+    does. Undecodable clips count as 'other'."""
+    if not detections:
+        return "other", "no decodable audio"
+    if len(detections) == 1:
+        return detections[0].label, "one clip"
+    dur: dict = {}
+    for d in detections:
+        dur[d.label] = dur.get(d.label, 0.0) + max(d.duration_s, 0.0)
+    total = sum(dur.values())
+    if total <= 0:
+        return "other", "no decodable audio"
+    label, held = max(dur.items(), key=lambda kv: kv[1])
+    share = held / total
+    if share >= _MAJORITY:
+        return label, f"{len(detections)} clips, {label} {share:.0%} of the audio"
+    parts = ", ".join(f"{k} {v / total:.0%}" for k, v in sorted(dur.items(), key=lambda kv: -kv[1]))
+    return "mixed", f"{len(detections)} clips, no kind holds 2/3 ({parts})"
+
+
 class GaiaCppBackendAdapter:
     """
     In-process GGUF backend using gaia_cpp C++ extension.
@@ -355,12 +441,16 @@ class GaiaCppBackendAdapter:
                                 mmproj, info["vision"], info["audio"])
 
         # idr0.7.1: hearing. Both off by default (today's behaviour exactly).
+        # idr0.7.2: ears by kind of sound (GAIA_AUDIO_EARS; GAIA_AUDIO_ADAPTER
+        # = speech=). Nothing is loaded and no detector runs unless one is set.
         self._audio_stock = _audio_stock_enabled()
         self._ear_id = -1
         self._ear_path = ""
-        ear = os.environ.get("GAIA_AUDIO_ADAPTER", "").strip()
-        if ear:
-            self._load_ear(ear)
+        self._ears: dict = {}
+        self._ear_paths: dict = {}
+        for label, spec in _parse_ears(os.environ.get("GAIA_AUDIO_EARS", ""),
+                                       os.environ.get("GAIA_AUDIO_ADAPTER", "")).items():
+            self._load_ear(spec, label)
 
         # ojwf: MTP speculative decoding. GAIA_CPP_MTP_DRAFT names a draft
         # "assistant" GGUF made for this model (Gemma 4 12B:
@@ -404,11 +494,21 @@ class GaiaCppBackendAdapter:
         }
 
     def _hearing_health(self) -> dict:
-        """idr0.7.1's hearing settings; nothing when both are off."""
-        if not getattr(self, "_audio_stock", False) and not os.environ.get("GAIA_AUDIO_ADAPTER", "").strip():
+        """idr0.7.1/.2's hearing settings and routing counts; nothing when
+        every hearing flag is off."""
+        if not getattr(self, "_audio_stock", False) and not _ears_configured():
             return {}
+        stats = getattr(self, "_hearing_stats", None) or {}
+        lock = getattr(self, "_hearing_lock", None)
+        with (lock or contextlib.nullcontext()):
+            routing = {"labels": dict(stats.get("labels", {})), "ears": dict(stats.get("ears", {})),
+                       "no_ear": stats.get("no_ear", 0), "mixed": stats.get("mixed", 0),
+                       "last": stats.get("last")}
         return {"hearing": {"stock_format": bool(getattr(self, "_audio_stock", False)),
-                            "ear_adapter": getattr(self, "_ear_path", "") or None}}
+                            "ear_adapter": getattr(self, "_ear_path", "") or None,
+                            "ears": dict(getattr(self, "_ear_paths", {}) or {}),
+                            "detector": _detect_enabled(),
+                            "routing": routing}}
 
     def mtp_stats(self) -> dict:
         """MTP draft counters ({} on an extension without MTP). Like kv_stats,
@@ -659,10 +759,11 @@ class GaiaCppBackendAdapter:
             write_fn(f"data: {json.dumps(chunk)}\n\n".encode())
 
         text = None
+        ear = self._wants_ear(messages) if media else -1   # idr0.7.2: before the run-alone lock
         with self._generation():
             if media:
                 result = self._generate_media(prompt, media, token_callback, max_tokens, temperature,
-                                              top_p, repetition_penalty, self._wants_ear(messages))
+                                              top_p, repetition_penalty, ear)
             elif thinking_budget > 0 and enable_thinking:
                 text, p_tok, c_tok, result = self._generate_budgeted(
                     prompt, token_callback, max_tokens, temperature, top_p, repetition_penalty,
@@ -751,10 +852,11 @@ class GaiaCppBackendAdapter:
                                     native_thinking=native_thinking)
 
         text = None
+        ear = self._wants_ear(messages) if media else -1   # idr0.7.2: before the run-alone lock
         with self._generation():
             if media:
                 result = self._generate_media(prompt, media, None, max_tokens, temperature,
-                                              top_p, repetition_penalty, self._wants_ear(messages))
+                                              top_p, repetition_penalty, ear)
             elif thinking_budget > 0 and enable_thinking:
                 text, p_tok, c_tok, result = self._generate_budgeted(
                     prompt, None, max_tokens, temperature, top_p, repetition_penalty,
@@ -925,34 +1027,96 @@ class GaiaCppBackendAdapter:
     # empty, and the run-alone lock drops the slots' cached prompts; only text
     # prompts are ever cached, and those always run without the ear.
 
-    def _load_ear(self, spec: str) -> None:
+    def _load_ear(self, spec: str, label: str = "speech") -> None:
+        """Parse the adapter for `label` once and keep it detached. Two labels
+        naming the same file share one loaded copy."""
         path = _resolve_adapter_file(spec)
         if not path:
-            logger.warning("gaia_cpp: GAIA_AUDIO_ADAPTER=%r: no adapter.gguf found; hearing without an ear", spec)
+            logger.warning("gaia_cpp: %s ear %r: no adapter.gguf found; hearing %s without an ear",
+                           label, spec, label)
             return
         if not hasattr(self._backend, "load_lora_standby"):
-            logger.warning("gaia_cpp: GAIA_AUDIO_ADAPTER set, but this extension predates per-request "
-                           "adapters (rebuild gaia_cpp); hearing without an ear")
+            logger.warning("gaia_cpp: %s ear set, but this extension predates per-request "
+                           "adapters (rebuild gaia_cpp); hearing without an ear", label)
             return
-        ear = int(self._backend.load_lora_standby(path))
+        if not hasattr(self, "_ears"):
+            self._ears, self._ear_paths = {}, {}
+        same = [lab for lab, p in self._ear_paths.items() if p == path]
+        ear = self._ears[same[0]] if same else int(self._backend.load_lora_standby(path))
         if ear < 0:
-            logger.warning("gaia_cpp: could not load the ear adapter %s; hearing without it", path)
+            logger.warning("gaia_cpp: could not load the %s ear %s; hearing without it", label, path)
             return
-        self._ear_id, self._ear_path = ear, path
-        logger.info("gaia_cpp: ear adapter %s on for audio requests only", path)
+        self._ears[label], self._ear_paths[label] = ear, path
+        if label == "speech":
+            self._ear_id, self._ear_path = ear, path
+        logger.info("gaia_cpp: %s ear %s, on for audio heard as %s only", label, path, label)
 
-    def _wants_ear(self, messages) -> bool:
-        return getattr(self, "_ear_id", -1) >= 0 and _has_audio(messages)
+    def _ear_map(self) -> dict:
+        ears = getattr(self, "_ears", None)
+        if ears:
+            return ears
+        sid = getattr(self, "_ear_id", -1)   # an adapter built before idr0.7.2's map
+        return {"speech": sid} if sid >= 0 else {}
+
+    def _wants_ear(self, messages) -> int:
+        """The ear adapter id for this request, or -1. With no ear configured
+        (or no audio) nothing is decoded or classified. Otherwise each clip is
+        classified and the ear mapped to the request's kind of sound is
+        chosen (none for kinds without one, or a mix). GAIA_AUDIO_DETECT=0:
+        the speech ear on every audio request (f06d381's behaviour)."""
+        ears = self._ear_map()
+        if not ears or not _has_audio(messages):
+            return -1
+        if not _detect_enabled():
+            return ears.get("speech", -1)
+        from gaia_engine import audio_detect
+        dets = []
+        for clip in _audio_clips(messages):
+            d = audio_detect.classify_audio(clip)
+            if d.duration_s > 0 or d.label == "silence":
+                dets.append(d)
+        label, reason = _route_label(dets)
+        ear = ears.get(label, -1)
+        chosen = label if ear >= 0 else None
+        conf = dets[0].confidence if len(dets) == 1 else None
+        frac = dets[0].speech_fraction if len(dets) == 1 else None
+        ms = round(sum(d.ms for d in dets), 1)
+        logger.info("gaia_cpp hearing: %s (%s; confidence %s, speech fraction %s, %.1f ms) -> %s",
+                    label, reason, conf, frac, ms, f"{chosen} ear" if chosen else "no ear")
+        self._count_hearing(label, chosen, {"label": label, "reason": reason, "confidence": conf,
+                                            "speech_fraction": frac, "ear": chosen, "ms": ms,
+                                            "clips": [d.to_dict() for d in dets]})
+        return ear
+
+    def _count_hearing(self, label: str, ear, last: dict) -> None:
+        if not hasattr(self, "_hearing_lock"):
+            self._hearing_lock = threading.Lock()
+        with self._hearing_lock:
+            st = getattr(self, "_hearing_stats", None)
+            if st is None:
+                st = self._hearing_stats = {"labels": {}, "ears": {}, "no_ear": 0, "mixed": 0, "last": None}
+            if label == "mixed":
+                st["mixed"] += 1
+            else:
+                st["labels"][label] = st["labels"].get(label, 0) + 1
+            if ear:
+                st["ears"][ear] = st["ears"].get(ear, 0) + 1
+            else:
+                st["no_ear"] += 1
+            st["last"] = last
 
     def _generate_media(self, prompt: str, media: list, token_callback, max_tokens: int,
-                        temperature: float, top_p: float, repetition_penalty: float, ear: bool):
-        """generate_media, with the ear adapter on for this request when `ear`."""
+                        temperature: float, top_p: float, repetition_penalty: float, ear=-1):
+        """generate_media, with ear adapter `ear` (an id from load_lora_standby)
+        on for this request; -1 / None / False: no ear."""
         args = (prompt, media, token_callback, max_tokens, temperature, top_p, 0,
                 bool(self.capture_layers))
-        if not ear:
+        if ear is True:            # pre-idr0.7.2 callers passed a bool for the speech ear
+            ear = getattr(self, "_ear_id", -1)
+        if ear is None or ear is False or int(ear) < 0:
             return self._call(self._backend.generate_media, repetition_penalty, *args)
         return self._backend.generate_media(*args, repetition_penalty,
-                                            lora_extra=self._ear_id, lora_extra_scale=1.0)
+                                            lora_extra=int(ear), lora_extra_scale=1.0)
 
     # ── Prompt formatting ─────────────────────────────────────────────────────
 

@@ -70,7 +70,7 @@ def _apply_stop(text: str, stop, include: bool) -> str:
 _MANAGER_PATHS = {"/model/load", "/model/unload", "/model/swap", "/health", "/status", "/model/info",
                   "/adapter/load", "/adapter/unload", "/adapter/list", "/adapter/set",
                   "/inference/drain", "/inference/resume", "/inference/cancel",
-                  "/model/migrate"}
+                  "/inference/abort", "/model/migrate"}
 
 
 def _hide_cuda(environ) -> None:
@@ -425,6 +425,13 @@ class EngineManager:
                 try:
                     busy = getattr(self._cpp_backend, "generating", None)
                     if busy is not None and busy():
+                        # Stop it rather than let it run on a released model.
+                        abort = getattr(self._cpp_backend, "abort", None)
+                        if abort is not None and abort():
+                            deadline = time.time() + 5.0
+                            while busy() and time.time() < deadline:
+                                time.sleep(0.05)
+                    if busy is not None and busy():
                         logger.info("Continuity not saved: a generation is still running")
                     else:
                         saved = self._cpp_backend.save_continuity()
@@ -599,6 +606,20 @@ class EngineManager:
 
         threading.Thread(target=_run, name="respawn-wedged-worker", daemon=True).start()
         return True
+
+    def abort_inference(self) -> dict:
+        """yj81.1: stop every generation in flight without unloading the model
+        (gaia_cpp). Each ends with what it has; queued requests fail."""
+        backend = self._cpp_backend
+        abort = getattr(backend, "abort", None) if backend is not None else None
+        if abort is None:
+            return {"ok": False, "error": "abort needs the gaia_cpp backend (use /inference/cancel)"}
+        try:
+            stopped = bool(abort())
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+        return {"ok": True, "aborted": stopped,
+                "message": "generation aborted" if stopped else "nothing was generating"}
 
     def cancel_inference(self, respawn: bool = True) -> dict:
         """Cancel active generation by killing and optionally respawning the worker.
@@ -1659,6 +1680,9 @@ class ManagedEngineHandler(BaseHTTPRequestHandler):
 
         elif self.path == "/inference/resume":
             self._json(self.manager.resume())
+
+        elif self.path == "/inference/abort":
+            self._json(self.manager.abort_inference())
 
         elif self.path == "/inference/cancel":
             # Cancel active generation — kill worker and respawn

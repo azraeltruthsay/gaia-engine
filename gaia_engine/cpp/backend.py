@@ -533,26 +533,70 @@ class GaiaCppBackendAdapter:
         """One request at a time on one slot (the request lock); with several
         slots the extension schedules them, and this only counts them so the
         stats readers don't call in while one runs (995m.1)."""
-        if getattr(self, "slots", 1) <= 1:
-            with self._request_lock:
+        with self._runaway_guard():
+            if getattr(self, "slots", 1) <= 1:
+                with self._request_lock:
+                    yield
+                return
+            with self._inflight_lock:
+                self._inflight += 1
+            try:
                 yield
+            finally:
+                with self._inflight_lock:
+                    self._inflight -= 1
+
+    @contextlib.contextmanager
+    def _runaway_guard(self):
+        """yj81.1: GAIA_CPP_MAX_GENERATION_S > 0 aborts a generation that runs
+        longer (off by default). The abort stops every generation in flight,
+        so on several slots a runaway takes the others with it."""
+        try:
+            limit = float(os.environ.get("GAIA_CPP_MAX_GENERATION_S", "0") or 0)
+        except ValueError:
+            limit = 0.0
+        if limit <= 0:
+            yield
             return
-        with self._inflight_lock:
-            self._inflight += 1
+
+        def _stop() -> None:
+            if self.abort():
+                logger.warning("gaia_cpp: a generation ran past %.0f s and was aborted", limit)
+
+        timer = threading.Timer(limit, _stop)
+        timer.daemon = True
+        timer.start()
         try:
             yield
         finally:
-            with self._inflight_lock:
-                self._inflight -= 1
+            timer.cancel()
 
     def _busy(self) -> bool:
         return getattr(self, "slots", 1) > 1 and self._inflight > 0
 
     def generating(self) -> bool:
         """Whether a generation is running now, on any slot. Never waits."""
+        native = getattr(getattr(self, "_backend", None), "generating", None)
+        if native is not None:
+            try:
+                return bool(native())
+            except Exception:
+                pass
         if getattr(self, "slots", 1) <= 1:
             return self._request_lock.locked()
         return self._inflight > 0
+
+    def abort(self) -> bool:
+        """yj81.1: stop every generation in flight; each ends with what it
+        has (marked aborted), queued ones fail, and a reply cut short leaves
+        no KV to reuse. False when nothing ran or the extension predates it."""
+        native = getattr(getattr(self, "_backend", None), "abort_generation", None)
+        if native is None:
+            return False
+        stopped = bool(native())
+        if stopped:
+            logger.warning("gaia_cpp: generation aborted")
+        return stopped
 
     # ── KV cache control (d12t) ───────────────────────────────────────────────
 
@@ -668,6 +712,8 @@ class GaiaCppBackendAdapter:
         return {"ok": n > 0, "tokens": n, "path": base}
 
     def _log_reuse(self, result) -> None:
+        if getattr(result, "aborted", False):
+            logger.warning("gaia_cpp: generation aborted after %d tokens", result.completion_tokens)
         if self._kv_control and result.prompt_tokens:
             logger.debug("gaia_cpp: prompt %d tok — %d reused%s, %d evaluated%s",
                          result.prompt_tokens, result.reused_tokens,

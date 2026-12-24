@@ -166,6 +166,8 @@ struct GenerateResult {
     // ojwf: MTP draft tokens proposed / accepted in this request (0 = MTP off).
     int draft_tokens = 0;
     int draft_accepted = 0;
+    // Stopped by abort_generation() before it ended on its own.
+    bool aborted = false;
     // {layer_idx → raw float vector}, converted to numpy after GIL re-acquisition
     std::unordered_map<int, std::vector<float>> hidden_states;
 };
@@ -271,6 +273,7 @@ public:
             llama_model_free(model_);
             throw std::runtime_error("Failed to create llama context");
         }
+        llama_set_abort_callback(ctx_, &LlamaCppBackend::_abort_cb, this);
         vram_main_ = n_gpu_layers != 0 ? gaia_gpu_delta(gpu_free0) : 0;
         // r9rd: reused cache is cut back to a whole step from the start, so the
         // rest of the prompt is read in the same steps as a fresh read and the
@@ -314,6 +317,7 @@ public:
         bool capture_hidden,
         float repeat_penalty = 1.0f
     ) {
+        Running running(this);
         if (_batched(capture_hidden))
             return _generate_batched(prompt, nullptr, max_tokens, temperature, top_p, top_k,
                                      capture_hidden, repeat_penalty);
@@ -340,6 +344,7 @@ public:
         bool capture_hidden,
         float repeat_penalty = 1.0f
     ) {
+        Running running(this);
         if (_batched(capture_hidden))
             return _generate_batched(prompt, token_callback, max_tokens, temperature, top_p, top_k,
                                      capture_hidden, repeat_penalty);
@@ -570,6 +575,7 @@ public:
         int lora_extra = -1,
         float lora_extra_scale = 1.0f
     ) {
+        Running running(this);
         ExclusiveLock lock(this);
         repeat_penalty_ = repeat_penalty;
         if (!mtmd_) throw std::runtime_error("no projector loaded (load_mmproj)");
@@ -652,6 +658,7 @@ public:
         std::string full_text;
         int n_generated = 0;
         for (int step = 0; step < max_tokens; ++step) {
+            if (_aborting()) { result.aborted = true; break; }
             llama_token tok = llama_sampler_sample(sampler, ctx_, -1);
             if (_ends_turn(tok)) break;
             std::string piece = _token_to_piece(tok);
@@ -665,7 +672,7 @@ public:
             llama_batch next = llama_batch_get_one(&tok, 1);
             int ret = llama_decode(ctx_, next);
             if (capture_hidden) capture_state_.active.store(false, std::memory_order_release);
-            if (ret != 0) break;
+            if (ret != 0) { result.aborted = _aborting(); break; }
         }
         llama_sampler_free(sampler);
         if (capture_hidden) result.hidden_states = _copy_captures();
@@ -742,6 +749,7 @@ public:
         if (!lock.owns_lock()) { py::dict busy; busy["busy"] = true; return busy; }
         py::dict d;
         d["prefix_reuse"] = prefix_reuse_;
+        d["aborted_total"] = static_cast<int64_t>(stat_aborted_.load());
         d["reuse_align"] = static_cast<int64_t>(reuse_align_);
         d["cached_tokens"] = static_cast<int>(kv_tokens_.size());
         d["slots"] = n_slots_;
@@ -826,6 +834,37 @@ public:
     }
 
 private:
+    // ── Abort (yj81.1) ────────────────────────────────────────────────────
+    // abort_generation() stops every generation in flight, and any that start
+    // before they have all ended: the decode loops check abort_ between
+    // tokens, and llama.cpp's abort callback checks it inside a decode (on the
+    // CPU backend; on the GPU the loops' checks stop it). It is only set while
+    // something runs, and the last generation to end clears it, so a stale
+    // abort never stops the next request.
+    std::atomic<int> running_{0};
+    std::atomic<bool> abort_{false};
+    std::atomic<long long> stat_aborted_{0};
+    struct Running {
+        LlamaCppBackend* b;
+        explicit Running(LlamaCppBackend* backend) : b(backend) { b->running_.fetch_add(1); }
+        ~Running() { if (b->running_.fetch_sub(1) == 1) b->abort_.store(false); }
+    };
+    static bool _abort_cb(void* p) {
+        return static_cast<LlamaCppBackend*>(p)->abort_.load(std::memory_order_relaxed);
+    }
+    bool _aborting() const { return abort_.load(std::memory_order_relaxed); }
+
+  public:
+    // Stop every generation in flight; false when none was running.
+    bool abort_generation() {
+        if (running_.load() <= 0) return false;
+        abort_.store(true);
+        ++stat_aborted_;
+        return true;
+    }
+    bool generating() const { return running_.load() > 0; }
+
+  private:
     std::string model_path_;
     std::string kv_type_ = "f16";
     long long vram_main_ = 0, vram_mtp_ = 0, vram_mmproj_ = 0;  // bytes
@@ -1214,6 +1253,24 @@ private:
         struct Fed { std::shared_ptr<SlotReq> r; int n; bool tok; };  // n prompt tokens, or the sampled token
 
         for (;;) {
+            if (_aborting()) {
+                // Every request ends with what it has; the queued ones aren't started.
+                for (auto& r : active) {
+                    Slot& sl = slots_[static_cast<size_t>(r->slot)];
+                    llama_memory_seq_rm(mem, r->slot + 1, -1, -1);
+                    sl.kv.clear();
+                    r->result.aborted = true;
+                    _finish(r);
+                }
+                active.clear();
+                std::deque<std::shared_ptr<SlotReq>> queued;
+                {
+                    std::lock_guard<std::mutex> lk(sched_mtx_);
+                    queued.swap(pending_);
+                }
+                for (auto& r : queued) _finish(r, "generation aborted", /*counted=*/false);
+                break;
+            }
             _admit(active);
             if (active.empty()) break;
 
@@ -1316,6 +1373,7 @@ private:
                     Slot& sl = slots_[static_cast<size_t>(r->slot)];
                     llama_memory_seq_rm(mem, r->slot + 1, -1, -1);
                     sl.kv.clear();
+                    r->result.aborted = _aborting();
                     _finish(r);
                 }
                 active.clear();
@@ -1674,6 +1732,7 @@ private:
 
         if (ret != 0) {
             _invalidate_kv();
+            if (_aborting()) throw std::runtime_error("generation aborted");
             throw std::runtime_error("llama_decode failed on prompt (ret=" + std::to_string(ret) + ")");
         }
         kv_tokens_ = prompt_tokens;
@@ -1698,6 +1757,12 @@ private:
         int n_generated = 0;
 
         for (int step = 0; step < max_tokens; ++step) {
+            if (_aborting()) {
+                // A reply cut short isn't the KV a follow-up should reuse.
+                result.aborted = true;
+                _invalidate_kv();
+                break;
+            }
             llama_token tok = llama_sampler_sample(sampler, ctx_, -1);
 
             if (_ends_turn(tok)) {
@@ -1729,8 +1794,9 @@ private:
             }
 
             if (ret != 0) {
-                // Context full or error: stop gracefully, and don't trust the
-                // cache for the next request.
+                // Context full, error or abort: stop gracefully, and don't
+                // trust the cache for the next request.
+                result.aborted = _aborting();
                 _invalidate_kv();
                 break;
             }
@@ -1840,6 +1906,7 @@ private:
         bool done = false;
 
         while (!done && n_generated < max_tokens) {
+            if (_aborting()) { result.aborted = true; _invalidate_kv(); break; }
             int n_draft_max = std::min(n_ctx - n_past - 2, max_tokens - n_generated - 1);
             draft.clear();
             if (n_draft_max > 0) {
@@ -1873,7 +1940,8 @@ private:
                 capture_state_.all_tokens.store(false, std::memory_order_release);
             }
             if (ret != 0 || !common_speculative_process(spec_, batch_tgt)) {
-                _invalidate_kv();  // context full or error: stop, don't trust the cache
+                result.aborted = _aborting();
+                _invalidate_kv();  // context full, error or abort: stop, don't trust the cache
                 break;
             }
             ++n_past;  // id_last is now in the KV
@@ -1955,6 +2023,7 @@ PYBIND11_MODULE(gaia_cpp, m) {
         .def_readonly("snapshot_restored", &GenerateResult::snapshot_restored)
         .def_readonly("draft_tokens",      &GenerateResult::draft_tokens)
         .def_readonly("draft_accepted",    &GenerateResult::draft_accepted)
+        .def_readonly("aborted",           &GenerateResult::aborted)
         .def_property_readonly("hidden_states", [](const GenerateResult& r) {
             // Convert raw float vectors → numpy arrays (GIL is held here)
             return _hidden_states_to_numpy(r.hidden_states);
@@ -2056,6 +2125,9 @@ PYBIND11_MODULE(gaia_cpp, m) {
         .def("load_state",         &LlamaCppBackend::load_state, py::arg("path"),
              py::call_guard<py::gil_scoped_release>())
         .def("kv_stats",           &LlamaCppBackend::kv_stats)
+        // yj81.1: stop every generation in flight (never waits)
+        .def("abort_generation",   &LlamaCppBackend::abort_generation)
+        .def("generating",         &LlamaCppBackend::generating)
         // ojwf: MTP speculative decoding
         .def("enable_mtp",         &LlamaCppBackend::enable_mtp,
              py::arg("draft_path"), py::arg("n_max") = 3,

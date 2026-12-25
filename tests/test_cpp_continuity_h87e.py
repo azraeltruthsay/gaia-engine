@@ -1,0 +1,50 @@
+"""h87e (6): the continuity state carried across a gear shift.
+
+save_state wrote the whole live cache, the reply she had just generated
+included; restored, that KV (computed a token at a time) could stand in for
+the next turn's prompt, which holds the reply. And load_state marked none of
+the loaded state as a prompt read, so the live path reused none of it: a
+carried state was loaded and then read again.
+
+Needs a real model: GAIA_CPP_TEST_MODEL=/models/prime.gguf (skipped otherwise).
+"""
+import os
+
+import pytest
+
+MODEL = os.environ.get("GAIA_CPP_TEST_MODEL", "")
+pytestmark = pytest.mark.skipif(not (MODEL and os.path.exists(MODEL)), reason="needs GAIA_CPP_TEST_MODEL")
+
+
+def _turn(u):
+    return f"<|im_start|>user\n{u}<|im_end|>\n<|im_start|>assistant\n"
+
+
+SYS = "<|im_start|>system\nYou are a careful assistant. " + "Answer plainly and briefly. " * 200 + "<|im_end|>\n"
+A = SYS + _turn("Name three things a lighthouse keeper does every night, one line each.")
+
+
+def _engine():
+    from gaia_engine.cpp import gaia_cpp as G
+    b = G.LlamaCppBackend(MODEL, 0, [], 4096, 8, 8, "f16", 1)
+    b.set_prefix_reuse(True)
+    return b
+
+
+def test_continuity_is_the_prompt_read_and_is_reused(tmp_path, monkeypatch):
+    monkeypatch.setenv("GAIA_CPP_REUSE_ALIGN", "512")   # as on the GPU: reuse equals a fresh read
+    b1 = _engine()
+    r1 = b1.generate(A, 40, 0.0, 1.0, 1, False, 1.0)
+    path = str(tmp_path / "state.kv")
+    assert b1.save_state(path) == r1.prompt_tokens          # the reply isn't saved
+    B = A + r1.text + "<|im_end|>\n" + _turn("Which of those matters most in fog? Two sentences.")
+    del b1
+    b2 = _engine()
+    assert b2.load_state(path) == r1.prompt_tokens
+    pinned = [s for s in b2.kv_stats()["snapshots"] if s["pinned"]]
+    assert pinned and pinned[0]["prefilled"] == r1.prompt_tokens
+    r2 = b2.generate(B, 60, 0.0, 1.0, 1, False, 1.0)
+    assert r2.reused_tokens >= 512                            # the carried state is used
+    del b2
+    r3 = _engine().generate(B, 60, 0.0, 1.0, 1, False, 1.0)
+    assert r2.text == r3.text                                 # and answers as a fresh read

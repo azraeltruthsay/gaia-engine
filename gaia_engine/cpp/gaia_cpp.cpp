@@ -719,6 +719,18 @@ public:
     // Returns the number of tokens saved (0 = nothing to save / failed).
     int save_state(const std::string& path) {
         ExclusiveLock lock(this, /*drops_slots=*/false);
+        // h87e (6): only what was read as prompt. The reply generated after
+        // it was computed a token at a time and differs from a fresh read
+        // (r9rd); saved and restored, it was reused for the next turn, whose
+        // prompt holds that reply. The generated tail is dropped first (it
+        // is never reused from the live cache either).
+        if (kv_prefilled_ < kv_tokens_.size()) {
+            if (llama_memory_seq_rm(llama_get_memory(ctx_), 0, static_cast<llama_pos>(kv_prefilled_), -1)) {
+                kv_tokens_.resize(kv_prefilled_);
+            } else {
+                return 0;
+            }
+        }
         if (kv_tokens_.empty()) return 0;
         size_t n = llama_state_seq_save_file(ctx_, path.c_str(), 0,
                                              kv_tokens_.data(), kv_tokens_.size());
@@ -741,8 +753,13 @@ public:
         }
         toks.resize(n_tok);
         kv_tokens_ = toks;
-        kv_prefilled_ = 0;   // reused through its pinned snapshot, if at all
-        _take_snapshot(/*pinned=*/true);
+        // save_state writes prompt reads only (h87e 6), so all of it is
+        // reusable. It was marked 0 here, to be reused through the pinned
+        // snapshot; but the live cache then equals that snapshot, so it was
+        // never restored, and the live path reused nothing of it: a state
+        // carried across a gear shift was loaded and then read again.
+        kv_prefilled_ = n_tok;
+        _take_snapshot(/*pinned=*/true, n_tok);
         return static_cast<int>(n_tok);
     }
 
@@ -778,6 +795,7 @@ public:
             e["tokens"] = static_cast<int>(sn.tokens.size());
             e["bytes"] = static_cast<long long>(sn.data.size());
             e["pinned"] = sn.pinned;
+            e["prefilled"] = static_cast<int>(sn.prefilled);
             snaps.append(e);
             bytes += sn.data.size();
         }
@@ -1588,6 +1606,7 @@ private:
     struct KvSnapshot {
         std::vector<llama_token> tokens;  // what the saved KV holds
         std::vector<uint8_t> data;        // llama_state_seq_get_data blob
+        size_t prefilled = 0;             // leading tokens read as prompt (h87e 6)
         bool pinned = false;              // loaded baseline: never evicted
         uint64_t last_used = 0;
     };
@@ -1623,12 +1642,13 @@ private:
     }
 
     // Copy the live KV into a snapshot (replacing one for the same tokens).
-    void _take_snapshot(bool pinned) {
+    void _take_snapshot(bool pinned, size_t prefilled = SIZE_MAX) {
         if (kv_tokens_.empty() || (!pinned && snapshot_slots_ <= 0)) return;
         size_t size = llama_state_seq_get_size(ctx_, 0);
         if (size == 0) return;
         KvSnapshot sn;
         sn.tokens = kv_tokens_;
+        sn.prefilled = std::min(prefilled == SIZE_MAX ? kv_prefilled_ : prefilled, kv_tokens_.size());
         sn.data.resize(size);
         if (llama_state_seq_get_data(ctx_, sn.data.data(), size, 0) == 0) return;
         sn.pinned = pinned;
@@ -1674,7 +1694,7 @@ private:
             if (llama_state_seq_set_data(ctx_, best->data.data(), best->data.size(), 0) > 0) {
                 kv_tokens_ = best->tokens;
                 best->last_used = ++use_clock_;
-                reuse = best_n;
+                reuse = std::min(best_n, best->prefilled);   // h87e 6: prompt reads only
                 restored = true;
             } else {
                 kv_tokens_.clear();  // failed restore left nothing usable

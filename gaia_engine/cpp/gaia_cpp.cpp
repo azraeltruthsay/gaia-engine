@@ -1641,6 +1641,21 @@ private:
         for (auto& sl : slots_) if (!sl.busy) sl.kv.clear();
     }
 
+    // An aborted request drops only what it added: the first `n` tokens of
+    // seq 0 were valid before it (h87e). _invalidate_kv also emptied every
+    // snapshot, the pinned carried state among them; a gear shift aborts
+    // whatever is running and then saves, so it saved nothing (0 tokens).
+    void _keep_prefix(size_t n) {
+        n = std::min(n, kv_tokens_.size());
+        // Always trim: an aborted verify batch can sit past kv_tokens_.
+        if (!llama_memory_seq_rm(llama_get_memory(ctx_), 0, static_cast<llama_pos>(n), -1)) {
+            _invalidate_kv();
+            return;
+        }
+        kv_tokens_.resize(n);
+        kv_prefilled_ = std::min(kv_prefilled_, n);
+    }
+
     // Copy the live KV into a snapshot (replacing one for the same tokens).
     void _take_snapshot(bool pinned, size_t prefilled = SIZE_MAX) {
         if (kv_tokens_.empty() || (!pinned && snapshot_slots_ <= 0)) return;
@@ -1834,8 +1849,11 @@ private:
         }
 
         if (ret != 0) {
+            if (_aborting()) {
+                _keep_prefix(reuse);   // what was cached before this read
+                throw std::runtime_error("generation aborted");
+            }
             _invalidate_kv();
-            if (_aborting()) throw std::runtime_error("generation aborted");
             throw std::runtime_error("llama_decode failed on prompt (ret=" + std::to_string(ret) + ")");
         }
         kv_tokens_ = prompt_tokens;
@@ -1861,9 +1879,10 @@ private:
 
         for (int step = 0; step < max_tokens; ++step) {
             if (_aborting()) {
-                // A reply cut short isn't the KV a follow-up should reuse.
+                // A reply cut short isn't the KV a follow-up should reuse;
+                // the prompt read under it is.
                 result.aborted = true;
-                _invalidate_kv();
+                _keep_prefix(kv_prefilled_);
                 break;
             }
             llama_token tok = llama_sampler_sample(sampler, ctx_, -1);
@@ -1900,7 +1919,7 @@ private:
                 // Context full, error or abort: stop gracefully, and don't
                 // trust the cache for the next request.
                 result.aborted = _aborting();
-                _invalidate_kv();
+                if (result.aborted) _keep_prefix(kv_prefilled_); else _invalidate_kv();
                 break;
             }
             kv_tokens_.push_back(tok);  // now in the KV: a follow-up can reuse it
@@ -1971,6 +1990,10 @@ private:
         int ret = llama_process(ctx_, LLAMA_PROCESS_TYPE_DECODE, batch_prompt.get());
         if (capture_hidden) capture_state_.active.store(false, std::memory_order_release);
         if (ret != 0) {
+            if (_aborting()) {
+                _keep_prefix(reuse);
+                throw std::runtime_error("generation aborted");
+            }
             _invalidate_kv();
             throw std::runtime_error("llama_process failed on prompt (ret=" + std::to_string(ret) + ")");
         }
@@ -2009,7 +2032,7 @@ private:
         bool done = false;
 
         while (!done && n_generated < max_tokens) {
-            if (_aborting()) { result.aborted = true; _invalidate_kv(); break; }
+            if (_aborting()) { result.aborted = true; _keep_prefix(kv_prefilled_); break; }
             int n_draft_max = std::min(n_ctx - n_past - 2, max_tokens - n_generated - 1);
             draft.clear();
             if (n_draft_max > 0) {
@@ -2044,7 +2067,8 @@ private:
             }
             if (ret != 0 || !common_speculative_process(spec_, batch_tgt)) {
                 result.aborted = _aborting();
-                _invalidate_kv();  // context full, error or abort: stop, don't trust the cache
+                // context full or error: don't trust the cache; an abort keeps the prompt read
+                if (result.aborted) _keep_prefix(kv_prefilled_); else _invalidate_kv();
                 break;
             }
             ++n_past;  // id_last is now in the KV

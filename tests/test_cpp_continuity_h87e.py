@@ -48,3 +48,35 @@ def test_continuity_is_the_prompt_read_and_is_reused(tmp_path, monkeypatch):
     del b2
     r3 = _engine().generate(B, 60, 0.0, 1.0, 1, False, 1.0)
     assert r2.text == r3.text                                 # and answers as a fresh read
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_an_aborted_reply_keeps_the_prompt_read(tmp_path, mtp):
+    """A gear shift aborts whatever is running, then saves: the abort emptied
+    the whole cache (and every snapshot), so the shift saved 0 tokens."""
+    import threading
+    import time
+    core = os.environ.get("GAIA_CPP_TEST_CORE", "")
+    if not (core and os.path.exists(core)):
+        pytest.skip("needs GAIA_CPP_TEST_CORE (+ GAIA_CPP_TEST_DRAFT for MTP)")
+    from gaia_engine.cpp import gaia_cpp as G
+    b = G.LlamaCppBackend(core, 0, [], 4096, 8, 8, "q8_0", 1)
+    b.set_prefix_reuse(True)
+    if mtp:
+        draft = os.environ.get("GAIA_CPP_TEST_DRAFT", "")
+        if not (draft and os.path.exists(draft)):
+            pytest.skip("needs GAIA_CPP_TEST_DRAFT")
+        b.enable_mtp(draft, 3)
+    t = "<start_of_turn>user\n{}<end_of_turn>\n<start_of_turn>model\n"
+    a = "Answer plainly. " * 300 + "\n" + t.format("Write a long story about a lighthouse keeper.")
+    out = {}
+    th = threading.Thread(target=lambda: out.update(r=b.generate(a, 3000, 0.7, 0.9, 0, False, 1.0)))
+    th.start()
+    time.sleep(30)          # the prompt read, then some of the reply (CPU, 8 threads)
+    b.abort_generation()
+    th.join()
+    r = out["r"]
+    assert r.aborted and r.completion_tokens > 0
+    assert b.save_state(str(tmp_path / "s.kv")) >= r.prompt_tokens - 1      # the prompt read is kept
+    r2 = b.generate(a + r.text + "<end_of_turn>\n" + t.format("One sentence about fog."), 20, 0.0, 1.0, 1, False, 1.0)
+    assert r2.reused_tokens >= r.prompt_tokens - 1 and r2.text.strip()

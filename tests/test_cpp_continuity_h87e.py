@@ -24,9 +24,9 @@ SYS = "<|im_start|>system\nYou are a careful assistant. " + "Answer plainly and 
 A = SYS + _turn("Name three things a lighthouse keeper does every night, one line each.")
 
 
-def _engine():
+def _engine(slots=1):
     from gaia_engine.cpp import gaia_cpp as G
-    b = G.LlamaCppBackend(MODEL, 0, [], 4096, 8, 8, "f16", 1)
+    b = G.LlamaCppBackend(MODEL, 0, [], 4096, 8, 8, "f16", slots)
     b.set_prefix_reuse(True)
     return b
 
@@ -99,3 +99,26 @@ def test_a_re_read_turn_is_what_is_saved(tmp_path, monkeypatch):
     b2 = _engine()
     assert b2.load_state(path) == r1.prompt_tokens
     assert b2.generate(B, 20, 0.0, 1.0, 1, False, 1.0).reused_tokens >= 512
+
+
+def test_with_slots_the_state_saved_is_the_last_request_and_loads_where_slots_look(tmp_path, monkeypatch):
+    """Bug 5: with slots (Prime on the GPU runs 3) every request runs in a
+    slot's sequence, but save_state saved sequence 0 (re-read 1676 tokens,
+    saved 587, 2026-12-26) and load_state loaded into it, where no slot looks."""
+    monkeypatch.setenv("GAIA_CPP_REUSE_ALIGN", "512")
+    b1 = _engine(3)
+    r1 = b1.generate(A, 40, 0.0, 1.0, 1, False, 1.0)
+    check = "<|im_start|>system\nReply YES or NO.<|im_end|>\n" + _turn("Is the sky green?")
+    b1.generate(check, 3, 0.0, 1.0, 1, False, 1.0)
+    b1.generate(A, 0, 0.0, 1.0, 1, False, 1.0)          # the re-read before a save
+    path = str(tmp_path / "state.kv")
+    assert b1.save_state(path) == r1.prompt_tokens
+    B = A + r1.text + "<|im_end|>\n" + _turn("Which of those matters most in fog? Two sentences.")
+    del b1
+    b2 = _engine(3)
+    assert b2.load_state(path) == r1.prompt_tokens
+    assert r1.prompt_tokens in b2.kv_stats()["slot_prefilled_tokens"]
+    r2 = b2.generate(B, 40, 0.0, 1.0, 1, False, 1.0)
+    assert r2.reused_tokens >= 512
+    del b2
+    assert r2.text == _engine(3).generate(B, 40, 0.0, 1.0, 1, False, 1.0).text

@@ -719,6 +719,21 @@ public:
     // Returns the number of tokens saved (0 = nothing to save / failed).
     int save_state(const std::string& path) {
         ExclusiveLock lock(this, /*drops_slots=*/false);
+        // h87e (5): with slots, the last request ran in one of them, and
+        // sequence 0 held something older (a state loaded at the last shift).
+        if (n_slots_ > 1 && last_seq_ > 0) {
+            Slot& sl = slots_[static_cast<size_t>(last_seq_ - 1)];
+            if (sl.busy) return 0;
+            const llama_seq_id seq = static_cast<llama_seq_id>(last_seq_);
+            const size_t keep = std::min(sl.prefilled, sl.kv.size());
+            if (keep < sl.kv.size()) {
+                if (!llama_memory_seq_rm(llama_get_memory(ctx_), seq, static_cast<llama_pos>(keep), -1)) return 0;
+                sl.kv.resize(keep);
+            }
+            if (sl.kv.empty()) return 0;
+            size_t n = llama_state_seq_save_file(ctx_, path.c_str(), seq, sl.kv.data(), sl.kv.size());
+            return n > 0 ? static_cast<int>(sl.kv.size()) : 0;
+        }
         // h87e (6): only what was read as prompt. The reply generated after
         // it was computed a token at a time and differs from a fresh read
         // (r9rd); saved and restored, it was reused for the next turn, whose
@@ -741,8 +756,26 @@ public:
     // pinned snapshot (never evicted) so later requests can build on it.
     // Returns the number of tokens loaded (0 = failed; the cache is then empty).
     int load_state(const std::string& path) {
-        ExclusiveLock lock(this);
+        // h87e (5): with slots, the state goes into slot 0, where the
+        // scheduler's prefix match finds it (it never looks at sequence 0);
+        // so the lock mustn't drop the slots' caches on the way out.
+        ExclusiveLock lock(this, /*drops_slots=*/n_slots_ <= 1);
+        for (auto& sl : slots_) if (sl.busy) return 0;
         _invalidate_kv();
+        if (n_slots_ > 1) {
+            std::vector<llama_token> toks(static_cast<size_t>(llama_n_ctx(ctx_)));
+            size_t n_tok = 0;
+            size_t n = llama_state_seq_load_file(ctx_, path.c_str(), 1, toks.data(), toks.size(), &n_tok);
+            if (n == 0 || n_tok == 0) {
+                llama_memory_clear(llama_get_memory(ctx_), true);
+                return 0;
+            }
+            toks.resize(n_tok);
+            slots_[0].kv = toks;
+            slots_[0].prefilled = n_tok;
+            last_seq_ = 1;
+            return static_cast<int>(n_tok);
+        }
         std::vector<llama_token> toks(static_cast<size_t>(llama_n_ctx(ctx_)));
         size_t n_tok = 0;
         size_t n = llama_state_seq_load_file(ctx_, path.c_str(), 0,
@@ -777,6 +810,10 @@ public:
             py::list sl;
             for (auto& s : slots_) sl.append(static_cast<int>(s.kv.size()));
             d["slot_cached_tokens"] = sl;
+            py::list pf;
+            for (auto& s : slots_) pf.append(static_cast<int>(s.prefilled));
+            d["slot_prefilled_tokens"] = pf;
+            d["last_seq"] = last_seq_;
             d["batched_steps"] = stat_batched_steps_;
             d["batched_rows"] = stat_batched_rows_;
             // Where a scheduler step's time goes, ms in all: MTP drafting, the
@@ -1285,6 +1322,7 @@ private:
             sl.kv.resize(reuse);
             sl.prefilled = reuse;
             sl.busy = true;
+            last_seq_ = static_cast<int>(seq);
             r->slot = best;
             r->fed = reuse;
             r->smpl = _build_sampler(r->temperature, r->top_p, r->top_k, r->prompt, r->penalty);
@@ -1622,6 +1660,9 @@ private:
     bool prefix_reuse_ = true;
     size_t reuse_align_ = 0;   // r9rd: see the constructor
     size_t kv_prefilled_ = 0;  // r9rd: leading kv_tokens_ read as prompt
+    // h87e (5): the sequence the last request used: 0 for one that ran alone,
+    // slot i's i+1 for one the scheduler ran. save_state saves that one.
+    int last_seq_ = 0;
     int snapshot_slots_ = 2;
     std::vector<llama_token> kv_tokens_;  // tokens currently in seq 0's KV
     std::vector<KvSnapshot> snapshots_;
@@ -1734,6 +1775,7 @@ private:
         }
         kv_tokens_.resize(reuse);
         kv_prefilled_ = reuse;
+        last_seq_ = 0;
         return reuse;
     }
 

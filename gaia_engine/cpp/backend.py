@@ -738,6 +738,19 @@ class GaiaCppBackendAdapter:
         if base is None or not self._kv_control:
             return {"ok": False, "reason": "disabled"}
         text, _ = self._carried_text()
+        if text:
+            # h87e bug 8: the live KV is whichever request ran last, often an
+            # internal check after her turn, while the text is her turn's
+            # prompt. Read the text back in first (prefix reuse makes it free
+            # when it's already there), so the two saved belong together.
+            try:
+                with self._request_lock:
+                    r = _native_call(self._backend.generate, text, 0, 0.0, 1.0, 0, False)
+                logger.info("gaia_cpp: continuity text re-read before save (%d tok, %d reused)",
+                            r.prompt_tokens, r.reused_tokens)
+            except Exception:
+                logger.warning("gaia_cpp: could not re-read the continuity text; saving the live KV",
+                               exc_info=True)
         n = self.save_kv(base + ".kvstate")
         if text:
             os.makedirs(os.path.dirname(base), exist_ok=True)

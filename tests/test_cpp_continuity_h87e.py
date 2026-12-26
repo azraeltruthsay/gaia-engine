@@ -80,3 +80,22 @@ def test_an_aborted_reply_keeps_the_prompt_read(tmp_path, mtp):
     assert b.save_state(str(tmp_path / "s.kv")) >= r.prompt_tokens - 1      # the prompt read is kept
     r2 = b.generate(a + r.text + "<end_of_turn>\n" + t.format("One sentence about fog."), 20, 0.0, 1.0, 1, False, 1.0)
     assert r2.reused_tokens >= r.prompt_tokens - 1 and r2.text.strip()
+
+
+def test_a_re_read_turn_is_what_is_saved(tmp_path, monkeypatch):
+    """Bug 8: an internal check ran after her turn, so the live KV held the
+    check. The save reads her turn back in (max_tokens 0) and saves that."""
+    monkeypatch.setenv("GAIA_CPP_REUSE_ALIGN", "512")
+    b1 = _engine()
+    r1 = b1.generate(A, 40, 0.0, 1.0, 1, False, 1.0)
+    check = "<|im_start|>system\nReply YES or NO.<|im_end|>\n" + _turn("Is the sky green?")
+    b1.generate(check, 3, 0.0, 1.0, 1, False, 1.0)
+    rr = b1.generate(A, 0, 0.0, 1.0, 1, False, 1.0)
+    assert rr.prompt_tokens == r1.prompt_tokens and rr.completion_tokens == 0
+    path = str(tmp_path / "state.kv")
+    assert b1.save_state(path) == r1.prompt_tokens
+    B = A + r1.text + "<|im_end|>\n" + _turn("Which of those matters most in fog? Two sentences.")
+    del b1
+    b2 = _engine()
+    assert b2.load_state(path) == r1.prompt_tokens
+    assert b2.generate(B, 20, 0.0, 1.0, 1, False, 1.0).reused_tokens >= 512

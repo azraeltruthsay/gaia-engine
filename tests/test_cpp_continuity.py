@@ -203,3 +203,49 @@ def test_generating_counts_slots():
     assert not a.generating()
     a._inflight = 2
     assert a.generating()
+
+
+class KvHolding(FakeKv):
+    """A cache that holds one prompt: the last one read."""
+
+    def __init__(self):
+        super().__init__()
+        self.holds = ""
+        self.saved_holding = []
+
+    def generate(self, prompt, max_tokens, *a):
+        from types import SimpleNamespace
+        reused = len(prompt) if prompt == self.holds else 0
+        self.holds = prompt
+        return SimpleNamespace(prompt_tokens=len(prompt), reused_tokens=reused)
+
+    def save_state(self, path):
+        self.saved_holding.append(self.holds)
+        return super().save_state(path)
+
+
+def test_the_kv_saved_is_the_text_saved(tmp_path, cdir):
+    """h87e bug 8: her turn's prompt was saved as the text, and the live KV,
+    which held the internal check that ran after it, as the cache."""
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"m")
+    kv = KvHolding()
+    a = _adapter(str(model), kv)
+    a._render_prompt = lambda messages, enable_thinking=True, media=None: messages[0]["content"]
+    a.continuity_request(True)
+    a._build_prompt([{"role": "user", "content": "the conversation"}])
+    kv.holds = "the conversation"
+    a.continuity_request(False)
+    a._build_prompt([{"role": "user", "content": "pre-send check"}])
+    kv.holds = "pre-send check"                  # the check ran last
+    assert a.save_continuity()["ok"]
+    assert kv.saved_holding == ["the conversation"]
+    assert (cdir / "m.prompt.txt").read_text() == "the conversation"
+
+
+def test_a_failed_re_read_still_saves(tmp_path, cdir):
+    model = tmp_path / "m.gguf"
+    model.write_bytes(b"m")
+    a = _adapter(str(model))                     # FakeKv has no generate
+    a._last_prompt = "what she was holding"
+    assert a.save_continuity()["ok"]

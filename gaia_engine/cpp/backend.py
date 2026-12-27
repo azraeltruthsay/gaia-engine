@@ -871,11 +871,12 @@ class GaiaCppBackendAdapter:
         went; a callback argument is wrapped to see the first token."""
         t = _req_time
         t.t0, t.first, t.t1 = time.monotonic(), None, None
+        box = [None]   # the native code may call back from its own thread
 
         def timed(cb):
             def inner(*a, **k):
-                if t.first is None:
-                    t.first = time.monotonic()
+                if box[0] is None:
+                    box[0] = time.monotonic()
                 return cb(*a, **k)
             return inner
         args = tuple(timed(a) if callable(a) else a for a in args)
@@ -889,7 +890,7 @@ class GaiaCppBackendAdapter:
                     raise
                 return _native_call(fn, *args)
         finally:
-            t.t1 = time.monotonic()
+            t.first, t.t1 = box[0], time.monotonic()
 
     # ── A thought with a budget (995m.2) ──────────────────────────────────────
 

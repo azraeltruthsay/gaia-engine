@@ -368,3 +368,19 @@ def test_a_call_with_no_callback_has_no_first_token(tdir):
     a._log_reuse(a._call(lambda p, n: R, 1.0, "p", 4), "p")
     row = json.loads((tdir / "core-gpu.jsonl").read_text().splitlines()[0])
     assert "first_token_s" not in row and row["elapsed_s"] >= 0
+
+
+def test_a_first_token_sent_from_another_thread_is_seen(tdir):
+    import threading as _th
+    tdir.mkdir()
+    (tdir / "ON").write_text("")
+    a = _adapter("/no-such-dir/core-gpu.gguf")
+
+    def native_like(prompt, cb, n):
+        w = _th.Thread(target=cb, args=("hi",))
+        w.start()
+        w.join()
+        return R
+    a._log_reuse(a._call(native_like, 1.0, "p", lambda d: None, 4), "p")
+    row = json.loads((tdir / "core-gpu.jsonl").read_text().splitlines()[0])
+    assert row["first_token_s"] is not None

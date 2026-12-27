@@ -307,7 +307,9 @@ def test_a_state_saved_before_adapters_were_recorded_still_restores(tmp_path, cd
 
 
 # yj81: an opt-in prompt trace, to see where a turn's prompt stops matching
-# the cache. Off unless <trace dir>/ON exists.
+# the cache. Off unless <trace dir>/ON exists. (The model path is not a
+# link: the trace names the file after the real model, and with /models
+# mounted /models/core-gpu.gguf resolves to another name.)
 import types  # noqa: E402
 
 R = types.SimpleNamespace(prompt_tokens=900, reused_tokens=512, evaluated_tokens=388,
@@ -322,7 +324,7 @@ def tdir(tmp_path, monkeypatch):
 
 
 def test_nothing_is_written_without_the_flag(tdir):
-    a = _adapter("/models/core-gpu.gguf")
+    a = _adapter("/no-such-dir/core-gpu.gguf")
     a._log_reuse(R, "<|turn>system ...")
     assert not tdir.exists()
 
@@ -330,9 +332,39 @@ def test_nothing_is_written_without_the_flag(tdir):
 def test_with_the_flag_each_request_is_written(tdir):
     tdir.mkdir()
     (tdir / "ON").write_text("")
-    a = _adapter("/models/core-gpu.gguf")
+    a = _adapter("/no-such-dir/core-gpu.gguf")
     a._log_reuse(R, "first prompt")
     a._log_reuse(R, "second prompt")
     rows = [json.loads(line) for line in (tdir / "core-gpu.jsonl").read_text().splitlines()]
     assert [r["prompt"] for r in rows] == ["first prompt", "second prompt"]
     assert rows[0]["reused"] == 512 and rows[0]["evaluated"] == 388
+
+
+def test_the_trace_says_where_the_time_went(tdir):
+    tdir.mkdir()
+    (tdir / "ON").write_text("")
+    a = _adapter("/no-such-dir/core-gpu.gguf")
+    got = []
+
+    def fake_stream(prompt, cb, n):
+        import time as _t
+        _t.sleep(0.05)
+        cb("hi")
+        _t.sleep(0.05)
+        return R
+    res = a._call(fake_stream, 1.0, "p", got.append, 4)
+    a._log_reuse(res, "p")
+    row = json.loads((tdir / "core-gpu.jsonl").read_text().splitlines()[0])
+    assert got == ["hi"]
+    assert 0.04 <= row["first_token_s"] < row["elapsed_s"]
+    assert row["elapsed_s"] >= 0.09 and row["completion_tokens"] == 3
+    assert row["prompt"] == "p"
+
+
+def test_a_call_with_no_callback_has_no_first_token(tdir):
+    tdir.mkdir()
+    (tdir / "ON").write_text("")
+    a = _adapter("/no-such-dir/core-gpu.gguf")
+    a._log_reuse(a._call(lambda p, n: R, 1.0, "p", 4), "p")
+    row = json.loads((tdir / "core-gpu.jsonl").read_text().splitlines()[0])
+    assert "first_token_s" not in row and row["elapsed_s"] >= 0

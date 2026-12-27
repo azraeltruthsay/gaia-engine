@@ -17,6 +17,7 @@ import logging
 import re
 import os
 import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Iterator, List, Optional, Tuple
@@ -294,6 +295,8 @@ def _route_label(detections: list) -> tuple:
 # yj81.1: the session this thread is generating for, so abort_request(session)
 # stops that conversation's reply and nobody else's.
 _req_tag = threading.local()
+# yj81: this thread's last native call's timing (see _call), for the trace.
+_req_time = threading.local()
 
 
 def _session_tagged(method):
@@ -846,7 +849,14 @@ class GaiaCppBackendAdapter:
                 return
             rec = {"at": datetime.now(timezone.utc).isoformat(), "prompt_tokens": result.prompt_tokens,
                    "reused": result.reused_tokens, "evaluated": result.evaluated_tokens,
-                   "snapshot": bool(getattr(result, "snapshot_restored", False)), "prompt": prompt}
+                   "snapshot": bool(getattr(result, "snapshot_restored", False))}
+            t0, first, t1 = (getattr(_req_time, k, None) for k in ("t0", "first", "t1"))
+            if t0 is not None and t1 is not None:
+                rec["elapsed_s"] = round(t1 - t0, 3)
+                if first is not None:
+                    rec["first_token_s"] = round(first - t0, 3)
+                rec["completion_tokens"] = getattr(result, "completion_tokens", None)
+            rec["prompt"] = prompt
             with open(path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except Exception:
@@ -855,15 +865,31 @@ class GaiaCppBackendAdapter:
     @staticmethod
     def _call(fn, repetition_penalty: float, *args):
         """Call a generate function with the repetition penalty (frlp) as its
-        last argument; an extension built before it takes one argument fewer."""
-        if repetition_penalty == 1.0:
-            return _native_call(fn, *args)
+        last argument; an extension built before it takes one argument fewer.
+        yj81: the call's start, its first streamed token and its end are kept
+        for this thread (_req_time) so the prompt trace can say where the time
+        went; a callback argument is wrapped to see the first token."""
+        t = _req_time
+        t.t0, t.first, t.t1 = time.monotonic(), None, None
+
+        def timed(cb):
+            def inner(*a, **k):
+                if t.first is None:
+                    t.first = time.monotonic()
+                return cb(*a, **k)
+            return inner
+        args = tuple(timed(a) if callable(a) else a for a in args)
         try:
-            return _native_call(fn, *args, repetition_penalty)
-        except TypeError as e:
-            if "incompatible function arguments" not in str(e):
-                raise
-            return _native_call(fn, *args)
+            if repetition_penalty == 1.0:
+                return _native_call(fn, *args)
+            try:
+                return _native_call(fn, *args, repetition_penalty)
+            except TypeError as e:
+                if "incompatible function arguments" not in str(e):
+                    raise
+                return _native_call(fn, *args)
+        finally:
+            t.t1 = time.monotonic()
 
     # ── A thought with a budget (995m.2) ──────────────────────────────────────
 

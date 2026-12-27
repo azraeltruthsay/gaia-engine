@@ -810,7 +810,8 @@ class GaiaCppBackendAdapter:
             n = self.load_kv(base + ".kvstate")
             logger.info("gaia_cpp: continuity KV restored after the adapter change (%d tokens)", n)
 
-    def _log_reuse(self, result) -> None:
+    def _log_reuse(self, result, prompt: str = "") -> None:
+        self._trace(result, prompt)
         if getattr(result, "aborted", False):
             logger.warning("gaia_cpp: generation aborted after %d tokens", result.completion_tokens)
         if self._kv_control and result.prompt_tokens:
@@ -820,6 +821,36 @@ class GaiaCppBackendAdapter:
                          result.evaluated_tokens,
                          f"; MTP {result.draft_accepted}/{result.draft_tokens} drafted accepted"
                          if getattr(result, "draft_tokens", 0) else "")
+
+    # A prompt trace for measuring reuse (yj81): while <trace dir>/ON exists,
+    # each request's prompt and its reuse counts go to <trace dir>/<model>.jsonl.
+    # The trace dir is GAIA_CPP_TRACE_DIR, else "trace" beside the continuity
+    # dir. Off (no ON file) it costs one stat per request.
+    _TRACE_MAX_BYTES = 64 * 1024 * 1024
+
+    def _trace_dir(self) -> str:
+        d = os.environ.get("GAIA_CPP_TRACE_DIR", "")
+        if not d:
+            c = os.environ.get("GAIA_CPP_CONTINUITY_DIR", "/shared/kv_states/continuity")
+            d = os.path.join(os.path.dirname(c.rstrip("/")), "trace")
+        return d
+
+    def _trace(self, result, prompt: str) -> None:
+        try:
+            d = self._trace_dir()
+            if not (prompt and os.path.exists(os.path.join(d, "ON"))):
+                return
+            model = os.path.basename(os.path.realpath(getattr(self, "model_path", "") or "")).replace(".gguf", "")
+            path = os.path.join(d, f"{model or 'model'}.jsonl")
+            if os.path.exists(path) and os.path.getsize(path) > self._TRACE_MAX_BYTES:
+                return
+            rec = {"at": datetime.now(timezone.utc).isoformat(), "prompt_tokens": result.prompt_tokens,
+                   "reused": result.reused_tokens, "evaluated": result.evaluated_tokens,
+                   "snapshot": bool(getattr(result, "snapshot_restored", False)), "prompt": prompt}
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        except Exception:
+            logger.debug("gaia_cpp: prompt trace not written", exc_info=True)
 
     @staticmethod
     def _call(fn, repetition_penalty: float, *args):
@@ -857,7 +888,7 @@ class GaiaCppBackendAdapter:
 
         first = self._call(self._backend.generate_stream, repetition_penalty, prompt, gather,
                            min(budget, max_tokens), temperature, top_p, 0, bool(self.capture_layers))
-        self._log_reuse(first)
+        self._log_reuse(first, prompt)
         used = first.completion_tokens
         thought = "".join(pieces)
         left = max_tokens - used
@@ -868,7 +899,7 @@ class GaiaCppBackendAdapter:
             gather(closing)
         second = self._call(self._backend.generate_stream, repetition_penalty, prompt + thought + closing,
                             gather, left, temperature, top_p, 0, bool(self.capture_layers))
-        self._log_reuse(second)
+        self._log_reuse(second, prompt + thought + closing)
         return "".join(pieces), first.prompt_tokens, used + second.completion_tokens, second
 
     # ── Streaming generation ──────────────────────────────────────────────────
@@ -928,7 +959,7 @@ class GaiaCppBackendAdapter:
                                     0,  # top_k
                                     bool(self.capture_layers))
         if text is None:
-            self._log_reuse(result)
+            self._log_reuse(result, prompt)
             text, p_tok, c_tok = result.text, result.prompt_tokens, result.completion_tokens
 
         # Write activation log from final result (hidden states of last token)
@@ -1021,7 +1052,7 @@ class GaiaCppBackendAdapter:
                                     prompt, max_tokens, temperature, top_p, 0,
                                     bool(self.capture_layers))
         if text is None:
-            self._log_reuse(result)
+            self._log_reuse(result, prompt)
             text, p_tok, c_tok = result.text, result.prompt_tokens, result.completion_tokens
         if native_thinking and enable_thinking and "<think>" not in text[:20]:
             text = "<think>\n" + text    # the prompt opened it: give the split its marker
@@ -1116,7 +1147,7 @@ class GaiaCppBackendAdapter:
         with self._generation():
             result = self._call(self._backend.generate, repetition_penalty,
                                 prompt, max_tokens, temperature, top_p, 0, False)
-        self._log_reuse(result)
+        self._log_reuse(result, prompt)
         return {
             "id":      f"cmpl-{uuid.uuid4().hex[:8]}",
             "object":  "text_completion",
@@ -1141,7 +1172,7 @@ class GaiaCppBackendAdapter:
         with self._generation():
             result = self._call(self._backend.generate_stream, repetition_penalty,
                                 prompt, token_callback, max_tokens, temperature, top_p, 0, False)
-        self._log_reuse(result)
+        self._log_reuse(result, prompt)
         if write_fn is not None:
             final = {"id": gen_id, "object": "text_completion",
                      "choices": [{"index": 0, "text": "", "finish_reason": _finish_reason(result)}],

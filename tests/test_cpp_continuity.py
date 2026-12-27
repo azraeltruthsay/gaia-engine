@@ -304,3 +304,35 @@ def test_a_state_saved_before_adapters_were_recorded_still_restores(tmp_path, cd
     (cdir / "m.adapters.json").unlink()
     b = _adapter(model, KvWithLora())
     assert b.restore_continuity()["ok"] and b._backend.loaded == [str(cdir / "m.kvstate")]
+
+
+# yj81: an opt-in prompt trace, to see where a turn's prompt stops matching
+# the cache. Off unless <trace dir>/ON exists.
+import types  # noqa: E402
+
+R = types.SimpleNamespace(prompt_tokens=900, reused_tokens=512, evaluated_tokens=388,
+                          snapshot_restored=False, aborted=False, completion_tokens=3)
+
+
+@pytest.fixture
+def tdir(tmp_path, monkeypatch):
+    monkeypatch.setenv("GAIA_CPP_CONTINUITY_DIR", str(tmp_path / "continuity"))
+    monkeypatch.delenv("GAIA_CPP_TRACE_DIR", raising=False)
+    return tmp_path / "trace"
+
+
+def test_nothing_is_written_without_the_flag(tdir):
+    a = _adapter("/models/core-gpu.gguf")
+    a._log_reuse(R, "<|turn>system ...")
+    assert not tdir.exists()
+
+
+def test_with_the_flag_each_request_is_written(tdir):
+    tdir.mkdir()
+    (tdir / "ON").write_text("")
+    a = _adapter("/models/core-gpu.gguf")
+    a._log_reuse(R, "first prompt")
+    a._log_reuse(R, "second prompt")
+    rows = [json.loads(line) for line in (tdir / "core-gpu.jsonl").read_text().splitlines()]
+    assert [r["prompt"] for r in rows] == ["first prompt", "second prompt"]
+    assert rows[0]["reused"] == 512 and rows[0]["evaluated"] == 388

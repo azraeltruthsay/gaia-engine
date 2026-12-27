@@ -249,3 +249,58 @@ def test_a_failed_re_read_still_saves(tmp_path, cdir):
     a = _adapter(str(model))                     # FakeKv has no generate
     a._last_prompt = "what she was holding"
     assert a.save_continuity()["ok"]
+
+
+class KvWithLora(FakeKv):
+    def load_lora(self, path, scale):
+        self.loaded.clear()          # an adapter change empties the cache
+        return True
+
+    def clear_lora(self):
+        self.loaded.clear()
+
+
+def _model(tmp_path):
+    m = tmp_path / "m.gguf"
+    m.write_bytes(b"m")
+    (tmp_path / "standing.gguf").write_bytes(b"a")
+    return str(m), str(tmp_path / "standing.gguf")
+
+
+def test_a_state_saved_under_an_adapter_waits_for_it(tmp_path, cdir):
+    """h87e bug 7: KV computed under an adapter is wrong without it, and a
+    standing adapter loaded after the model wiped a restored state."""
+    model, standing = _model(tmp_path)
+    a = _adapter(model, KvWithLora())
+    a._last_prompt = "her turn"
+    a.load_adapter(standing, 0.5)
+    assert a.save_continuity()["ok"]
+
+    b = _adapter(model, KvWithLora())
+    out = b.restore_continuity()
+    assert not out["ok"] and out["reason"] == "adapters differ"
+    assert b._backend.loaded == [] and b.export_context()["prefix_text"] == "her turn"
+    b.load_adapter(standing, 0.5)                       # the standing adapter arrives
+    assert b._backend.loaded == [str(cdir / "m.kvstate")]
+
+
+def test_another_scale_is_another_set(tmp_path, cdir):
+    model, standing = _model(tmp_path)
+    a = _adapter(model, KvWithLora())
+    a._last_prompt = "her turn"
+    a.load_adapter(standing, 0.5)
+    a.save_continuity()
+    b = _adapter(model, KvWithLora())
+    b.restore_continuity()
+    b.load_adapter(standing, 1.0)
+    assert b._backend.loaded == []
+
+
+def test_a_state_saved_before_adapters_were_recorded_still_restores(tmp_path, cdir):
+    model, _ = _model(tmp_path)
+    a = _adapter(model, KvWithLora())
+    a._last_prompt = "her turn"
+    a.save_continuity()
+    (cdir / "m.adapters.json").unlink()
+    b = _adapter(model, KvWithLora())
+    assert b.restore_continuity()["ok"] and b._backend.loaded == [str(cdir / "m.kvstate")]

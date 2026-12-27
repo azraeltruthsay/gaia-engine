@@ -732,11 +732,27 @@ class GaiaCppBackendAdapter:
         key = os.path.basename(real).replace(".gguf", "")
         return os.path.join(d, key)
 
+    def _adapter_set(self) -> list:
+        """The adapters active now, as [real path, scale], in load order. KV
+        computed under one set is wrong under another (h87e bug 7)."""
+        return [list(a) for a in getattr(self, "_lora_set", [])]
+
+    @staticmethod
+    def _saved_adapter_set(base: str) -> list:
+        """The adapters a saved state was computed under; a state saved
+        before this was recorded had none (no adapter has run live since)."""
+        try:
+            with open(base + ".adapters.json", encoding="utf-8") as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return []
+
     def save_continuity(self) -> dict:
         """Save the live KV and the last prompt for this model file."""
         base = self._continuity_base()
         if base is None or not self._kv_control:
             return {"ok": False, "reason": "disabled"}
+        self._pending_restore = None
         text, _ = self._carried_text()
         if text:
             # h87e bug 8: the live KV is whichever request ran last, often an
@@ -752,6 +768,10 @@ class GaiaCppBackendAdapter:
                 logger.warning("gaia_cpp: could not re-read the continuity text; saving the live KV",
                                exc_info=True)
         n = self.save_kv(base + ".kvstate")
+        if n > 0:
+            os.makedirs(os.path.dirname(base), exist_ok=True)
+            with open(base + ".adapters.json", "w", encoding="utf-8") as f:
+                json.dump(self._adapter_set(), f)
         if text:
             os.makedirs(os.path.dirname(base), exist_ok=True)
             with open(base + ".prompt.txt", "w", encoding="utf-8") as f:
@@ -763,13 +783,32 @@ class GaiaCppBackendAdapter:
         base = self._continuity_base()
         if base is None or not self._kv_control:
             return {"ok": False, "reason": "disabled"}
-        n = self.load_kv(base + ".kvstate") if os.path.exists(base + ".kvstate") else 0
         try:
             with open(base + ".prompt.txt", encoding="utf-8") as f:
                 self._context_prompt = f.read()
         except OSError:
             pass
+        if not os.path.exists(base + ".kvstate"):
+            return {"ok": False, "tokens": 0, "path": base}
+        saved = self._saved_adapter_set(base)
+        if saved != self._adapter_set():
+            # Computed under other adapters: wrong here. Kept for when the
+            # set matches (a standing adapter is loaded after the model).
+            self._pending_restore = base
+            logger.info("gaia_cpp: continuity KV not restored: saved under adapters %s, active %s",
+                        saved, self._adapter_set())
+            return {"ok": False, "tokens": 0, "path": base, "reason": "adapters differ"}
+        n = self.load_kv(base + ".kvstate")
         return {"ok": n > 0, "tokens": n, "path": base}
+
+    def _restore_if_matching(self) -> None:
+        """After an adapter change: a restore skipped for its adapters is
+        loaded now if the set matches (the change emptied the cache)."""
+        base = getattr(self, "_pending_restore", None)
+        if base and self._saved_adapter_set(base) == self._adapter_set():
+            self._pending_restore = None
+            n = self.load_kv(base + ".kvstate")
+            logger.info("gaia_cpp: continuity KV restored after the adapter change (%d tokens)", n)
 
     def _log_reuse(self, result) -> None:
         if getattr(result, "aborted", False):
@@ -1118,6 +1157,10 @@ class GaiaCppBackendAdapter:
         success = self._backend.load_lora(adapter_path, scale)
         if success:
             self._lora_path = adapter_path
+            if not hasattr(self, "_lora_set"):
+                self._lora_set = []
+            self._lora_set.append((os.path.realpath(adapter_path), float(scale)))
+            self._restore_if_matching()
             logger.info("Loaded LoRA adapter: %s (scale=%.2f)", adapter_path, scale)
         else:
             logger.warning("Failed to load LoRA adapter: %s", adapter_path)
@@ -1127,6 +1170,8 @@ class GaiaCppBackendAdapter:
         """Unload all LoRA adapters."""
         self._backend.clear_lora()
         self._lora_path = None
+        self._lora_set = []
+        self._restore_if_matching()
         logger.info("LoRA adapters cleared")
 
     # ── The ear (idr0.7.1): an adapter for audio requests only ────────────────

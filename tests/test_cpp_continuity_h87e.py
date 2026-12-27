@@ -122,3 +122,31 @@ def test_with_slots_the_state_saved_is_the_last_request_and_loads_where_slots_lo
     assert r2.reused_tokens >= 512
     del b2
     assert r2.text == _engine(3).generate(B, 40, 0.0, 1.0, 1, False, 1.0).text
+
+
+def test_a_state_saved_under_an_adapter_is_used_only_under_it(tmp_path, monkeypatch):
+    """Bug 7: a state saved under an adapter, restored into an engine
+    without it, waits; when the adapter is loaded it is restored and reused,
+    and answers as a fresh read under that adapter does."""
+    adapter = os.environ.get("GAIA_CPP_TEST_ADAPTER", "")
+    if not (adapter and os.path.exists(adapter)):
+        pytest.skip("needs GAIA_CPP_TEST_ADAPTER")
+    from gaia_engine.cpp.backend import GaiaCppBackendAdapter
+    monkeypatch.setenv("GAIA_CPP_REUSE_ALIGN", "512")
+    monkeypatch.setenv("GAIA_CPP_CONTINUITY_DIR", str(tmp_path / "c"))
+    a = GaiaCppBackendAdapter(MODEL, 0, 4096, 8)
+    assert a.load_adapter(adapter, 0.5)
+    r1 = a._backend.generate(A, 40, 0.0, 1.0, 1, False, 1.0)
+    a._last_prompt = A
+    assert a.save_continuity()["tokens"] == r1.prompt_tokens
+    B = A + r1.text + "<|im_end|>\n" + _turn("Which of those matters most in fog? Two sentences.")
+    del a
+    b = GaiaCppBackendAdapter(MODEL, 0, 4096, 8)
+    assert b.restore_continuity().get("reason") == "adapters differ"
+    assert b.load_adapter(adapter, 0.5)                  # restored now
+    r2 = b._backend.generate(B, 40, 0.0, 1.0, 1, False, 1.0)
+    assert r2.reused_tokens >= 512
+    del b
+    c = GaiaCppBackendAdapter(MODEL, 0, 4096, 8)
+    c.load_adapter(adapter, 0.5)
+    assert r2.text == c._backend.generate(B, 40, 0.0, 1.0, 1, False, 1.0).text

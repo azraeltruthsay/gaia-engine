@@ -150,3 +150,19 @@ def test_a_state_saved_under_an_adapter_is_used_only_under_it(tmp_path, monkeypa
     c = GaiaCppBackendAdapter(MODEL, 0, 4096, 8)
     c.load_adapter(adapter, 0.5)
     assert r2.text == c._backend.generate(B, 40, 0.0, 1.0, 1, False, 1.0).text
+
+
+def test_a_short_check_does_not_take_the_conversations_slot(monkeypatch):
+    """dfs3: a request took the free slot sharing the most tokens, and a check
+    sharing only the opening tokens beat an empty slot; the conversation and
+    the check took turns in slot 0, and each turn reused nothing."""
+    monkeypatch.setenv("GAIA_CPP_REUSE_ALIGN", "512")
+    b = _engine(3)
+    r1 = b.generate(A, 40, 0.0, 1.0, 1, False, 1.0)
+    check = "<|im_start|>system\nAnswer yes or no.<|im_end|>\n" + _turn("Is fog wet?")
+    b.generate(check, 4, 0.0, 1.0, 1, False, 1.0)
+    B = A + r1.text + "<|im_end|>\n" + _turn("Which of those matters most in fog? Two sentences.")
+    r2 = b.generate(B, 20, 0.0, 1.0, 1, False, 1.0)
+    assert r2.reused_tokens >= 512
+    assert b.generate(check, 4, 0.0, 1.0, 1, False, 1.0).reused_tokens == 0   # too short to reuse; still apart
+    assert b.generate(B, 20, 0.0, 1.0, 1, False, 1.0).reused_tokens >= 512

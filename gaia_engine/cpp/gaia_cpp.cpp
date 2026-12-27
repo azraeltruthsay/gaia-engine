@@ -773,6 +773,7 @@ public:
             toks.resize(n_tok);
             slots_[0].kv = toks;
             slots_[0].prefilled = n_tok;
+            slots_[0].used = ++admit_tick_;   // the newest, not first out (dfs3)
             last_seq_ = 1;
             return static_cast<int>(n_tok);
         }
@@ -1138,7 +1139,9 @@ private:
         std::vector<llama_token> kv;   // tokens in this sequence's KV
         size_t prefilled = 0;          // how many of them were read as prompt (r9rd)
         bool busy = false;
+        uint64_t used = 0;             // admission tick it was last given (dfs3)
     };
+    uint64_t admit_tick_ = 0;
 
     // Run-alone lock: holds inference_mtx_ for an operation that uses the
     // context by itself. Counting the waiters stops the scheduler admitting
@@ -1290,6 +1293,18 @@ private:
 
     // Take waiting requests into free slots (inference_mtx_ held). A request
     // takes the free slot whose cached tokens share most of its prompt.
+    // What a slot's cache would give this prompt: only what was read as prompt
+    // (KV written while generating was computed a token at a time and differs
+    // from a fresh read, r9rd), never the last token (it gives the logits),
+    // rounded down to the reuse alignment.
+    size_t _usable_reuse(const Slot& sl, const std::vector<llama_token>& prompt) const {
+        if (!prefix_reuse_ || prompt.empty()) return 0;
+        size_t reuse = std::min({_common_prefix(sl.kv, prompt), sl.prefilled, sl.kv.size()});
+        if (reuse >= prompt.size()) reuse = prompt.size() - 1;
+        if (reuse_align_) reuse -= reuse % reuse_align_;
+        return reuse;
+    }
+
     void _admit(std::vector<std::shared_ptr<SlotReq>>& active) {
         llama_memory_t mem = llama_get_memory(ctx_);
         while (static_cast<int>(active.size()) < n_slots_ && exclusive_waiting_.load() == 0) {
@@ -1301,20 +1316,33 @@ private:
                 pending_.pop_front();
                 ++n_active_;
             }
+            // dfs3: the slot whose cache this request would actually use. A
+            // slot sharing a few opening tokens used to win over an empty one,
+            // so a short check and the conversation took turns in one slot and
+            // each wiped the other. With nothing usable anywhere, an empty slot,
+            // else the one least recently given.
             int best = -1;
-            size_t best_n = 0;
+            size_t best_reuse = 0;
             for (int i = 0; i < n_slots_; ++i) {
-                if (slots_[static_cast<size_t>(i)].busy) continue;
-                size_t n = _common_prefix(slots_[static_cast<size_t>(i)].kv, r->prompt);
-                if (best < 0 || n > best_n) { best = i; best_n = n; }
+                const Slot& c = slots_[static_cast<size_t>(i)];
+                if (c.busy) continue;
+                size_t u = _usable_reuse(c, r->prompt);
+                if (u > best_reuse) { best = i; best_reuse = u; }
+            }
+            if (best < 0) {
+                for (int i = 0; i < n_slots_; ++i) {
+                    const Slot& c = slots_[static_cast<size_t>(i)];
+                    if (c.busy) continue;
+                    if (best < 0) { best = i; continue; }
+                    const Slot& b = slots_[static_cast<size_t>(best)];
+                    if (b.kv.empty()) continue;
+                    if (c.kv.empty() || c.used < b.used) best = i;
+                }
             }
             Slot& sl = slots_[static_cast<size_t>(best)];
+            sl.used = ++admit_tick_;
             const llama_seq_id seq = static_cast<llama_seq_id>(best + 1);
-            // Only what was read as prompt: KV written while generating was
-            // computed a token at a time and differs from a fresh read (r9rd).
-            size_t reuse = prefix_reuse_ ? std::min({best_n, sl.prefilled, sl.kv.size()}) : 0;
-            if (reuse >= r->prompt.size()) reuse = r->prompt.size() - 1;  // the last token gives the logits
-            if (reuse_align_) reuse -= reuse % reuse_align_;
+            size_t reuse = _usable_reuse(sl, r->prompt);
             if (!llama_memory_seq_rm(mem, seq, static_cast<llama_pos>(reuse), -1)) {
                 llama_memory_seq_rm(mem, seq, -1, -1);
                 reuse = 0;

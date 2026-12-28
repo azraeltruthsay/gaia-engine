@@ -774,6 +774,7 @@ public:
             slots_[0].kv = toks;
             slots_[0].prefilled = n_tok;
             slots_[0].used = ++admit_tick_;   // the newest, not first out (dfs3)
+            slots_[0].held = true;            // until a request is given it (yj81.1)
             last_seq_ = 1;
             return static_cast<int>(n_tok);
         }
@@ -1140,6 +1141,11 @@ private:
         size_t prefilled = 0;          // how many of them were read as prompt (r9rd)
         bool busy = false;
         uint64_t used = 0;             // admission tick it was last given (dfs3)
+        // yj81.1: a state restored by load_state is kept until a request is
+        // given this slot. After a gear shift the warm-up, entity extraction
+        // and goal check each took an idle slot, and the third evicted the
+        // restored conversation (oldest tick) before her reply could use it.
+        bool held = false;
     };
     uint64_t admit_tick_ = 0;
 
@@ -1329,10 +1335,13 @@ private:
                 size_t u = _usable_reuse(c, r->prompt);
                 if (u > best_reuse) { best = i; best_reuse = u; }
             }
-            if (best < 0) {
+            // A held slot (a restored state, yj81.1) is passed over while
+            // another idle slot can be given instead.
+            for (int pass = 0; pass < 2 && best < 0; ++pass) {
                 for (int i = 0; i < n_slots_; ++i) {
                     const Slot& c = slots_[static_cast<size_t>(i)];
                     if (c.busy) continue;
+                    if (pass == 0 && c.held && !c.kv.empty()) continue;
                     if (best < 0) { best = i; continue; }
                     const Slot& b = slots_[static_cast<size_t>(best)];
                     if (b.kv.empty()) continue;
@@ -1340,6 +1349,7 @@ private:
                 }
             }
             Slot& sl = slots_[static_cast<size_t>(best)];
+            sl.held = false;
             sl.used = ++admit_tick_;
             const llama_seq_id seq = static_cast<llama_seq_id>(best + 1);
             size_t reuse = _usable_reuse(sl, r->prompt);

@@ -166,3 +166,24 @@ def test_a_short_check_does_not_take_the_conversations_slot(monkeypatch):
     assert r2.reused_tokens >= 512
     assert b.generate(check, 4, 0.0, 1.0, 1, False, 1.0).reused_tokens == 0   # too short to reuse; still apart
     assert b.generate(B, 20, 0.0, 1.0, 1, False, 1.0).reused_tokens >= 512
+
+
+def test_a_restored_state_outlasts_the_checks_before_her_reply(tmp_path, monkeypatch):
+    """yj81.1: after a gear shift a warm-up, the entity extraction and the goal
+    check each took an idle slot; with three slots the third evicted the
+    restored conversation (the oldest), and her reply reused nothing."""
+    monkeypatch.setenv("GAIA_CPP_REUSE_ALIGN", "512")
+    b1 = _engine(3)
+    r1 = b1.generate(A, 40, 0.0, 1.0, 1, False, 1.0)
+    path = str(tmp_path / "state.kv")
+    assert b1.save_state(path) == r1.prompt_tokens
+    del b1
+    b2 = _engine(3)
+    assert b2.load_state(path) == r1.prompt_tokens
+    for q in ("The quiet morning light came over the hills. " * 8, "Extract key entities: fog.", "What is the goal?"):
+        b2.generate("<|im_start|>system\nBe brief.<|im_end|>\n" + _turn(q), 2, 0.0, 1.0, 1, False, 1.0)
+    B = A + r1.text + "<|im_end|>\n" + _turn("Which of those matters most in fog? Two sentences.")
+    assert b2.generate(B, 20, 0.0, 1.0, 1, False, 1.0).reused_tokens >= 512
+    # once used, it is an ordinary slot again: four more prompts can take it
+    for q in ("one", "two", "three", "four"):
+        b2.generate("<|im_start|>system\nBe brief.<|im_end|>\n" + _turn(q * 3), 2, 0.0, 1.0, 1, False, 1.0)

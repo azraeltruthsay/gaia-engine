@@ -2245,7 +2245,12 @@ PYBIND11_MODULE(gaia_cpp, m) {
             py::arg("n_threads")      = -1,
             py::arg("n_threads_batch") = -1,
             py::arg("kv_type")        = std::string("f16"),
-            py::arg("n_slots")        = 1)   // 995m.1: requests decoded together
+            py::arg("n_slots")        = 1,   // 995m.1: requests decoded together
+            // yj81.1: loading the model reads GBs from disk; holding the GIL
+            // for it froze the whole engine process, /health included (5 s of
+            // every wake went to a probe waiting on Prime's CPU load). The
+            // constructor touches no Python objects.
+            py::call_guard<py::gil_scoped_release>())
         .def("n_slots", [](const LlamaCppBackend& self) { return self.slots(); })
 
         .def("generate",

@@ -284,6 +284,67 @@ def _audio_clips(messages) -> list:
     return clips
 
 
+_DETECT_CACHE: "dict" = {}
+_DETECT_CACHE_MAX = 32
+
+
+def _classify_clip(data: bytes):
+    """audio_detect's reading of one clip, cached by content: the note and
+    the ear choice read the same clip in one request (idr0.7.3)."""
+    import hashlib
+    key = hashlib.sha1(data).hexdigest()
+    hit = _DETECT_CACHE.get(key)
+    if hit is not None:
+        return hit
+    from gaia_engine import audio_detect
+    d = audio_detect.classify_audio(data)
+    if len(_DETECT_CACHE) >= _DETECT_CACHE_MAX:
+        _DETECT_CACHE.pop(next(iter(_DETECT_CACHE)))
+    _DETECT_CACHE[key] = d
+    return d
+
+
+# idr0.7.3: on a clip with sound but no speech she said 'Silence.' (7702 of
+# 7800 ESC-50 samples); neither she nor the base model recognises such
+# sounds. The detector knows the clip isn't silent, so its reading goes next
+# to the clip as a plain fact; she does the interpreting. GAIA_AUDIO_NOTE=1
+# adds it (default off).
+_HEARING_NOTE = "(Measured in this clip: sound is present, not speech, and it isn't silence.)"
+
+
+def _note_enabled() -> bool:
+    return os.environ.get("GAIA_AUDIO_NOTE", "0").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _with_hearing_note(messages: list) -> list:
+    """Messages with the detector's reading added, as a text part, to each
+    message whose audio is music or other sound (not speech, not silence)."""
+    if not _note_enabled():
+        return messages
+    out = []
+    for m in messages:
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, list) and any(_is_audio_part(p) for p in content):
+            dets = []
+            for p in content:
+                if _is_audio_part(p):
+                    try:
+                        data = _media_bytes(p)
+                    except Exception:   # noqa: BLE001
+                        data = None
+                    if data:
+                        d = _classify_clip(data)
+                        if d.duration_s > 0 and d.confidence > 0:   # an undecodable clip says nothing
+                            dets.append(d)
+            label, _ = _route_label(dets) if dets else ("", "")
+            if label in ("music", "other"):
+                rest = [q for q in content if not _is_audio_part(q)]
+                audio = [q for q in content if _is_audio_part(q)]
+                m = {**m, "content": rest + [{"type": "text", "text": _HEARING_NOTE}] + audio}
+        out.append(m)
+    return out
+
+
 def _route_label(detections: list) -> tuple:
     """(label, reason) for a request's clips: the one clip's label, or the
     label holding >= 2/3 of the audio by duration; 'mixed' (no ear) if none
@@ -1323,10 +1384,9 @@ class GaiaCppBackendAdapter:
             return -1
         if not _detect_enabled():
             return ears.get("speech", -1)
-        from gaia_engine import audio_detect
         dets = []
         for clip in _audio_clips(messages):
-            d = audio_detect.classify_audio(clip)
+            d = _classify_clip(clip)
             if d.duration_s > 0 or d.label == "silence":
                 dets.append(d)
         label, reason = _route_label(dets)
@@ -1505,6 +1565,8 @@ class GaiaCppBackendAdapter:
         generate_media(); the prompt then carries a marker for each.
         """
         is_gemma = self._family() == "gemma"
+        if media is not None and _has_audio(messages):
+            messages = _with_hearing_note(messages)   # idr0.7.3
         # idr0.7.1: a request with audio, in Gemma 4's own format, audio after
         # the text. Thinking only when asked for natively: in this format
         # thinking is on with <|think|> in the system turn, whereas the house

@@ -353,3 +353,52 @@ def test_two_labels_one_file_share_one_load(tmp_path):
     a._load_ear(str(d), "music")
     assert loaded == [str(d / "adapter.gguf")] and a._ears == {"speech": 7, "music": 7}
     assert a._ear_id == 7
+
+
+# ── idr0.7.3: the detector's reading as a fact next to the clip ──────────────
+
+def _note_in(prompt):
+    return backend._HEARING_NOTE in prompt
+
+
+@pytest.mark.parametrize("clip", [TONE, NOISE, MELODY])
+def test_sound_that_isnt_speech_gets_the_reading(clip, monkeypatch):
+    monkeypatch.setenv("GAIA_AUDIO_NOTE", "1")
+    media = []
+    p = _adapter(stock=True)._build_prompt(_clip_msgs(clip), enable_thinking=False, media=media)
+    assert _note_in(p) and p.index(backend._HEARING_NOTE) < p.index("<M>")
+    assert media == [clip]                       # the clip itself is unchanged
+
+
+@pytest.mark.parametrize("clip", [SPEECH, QUIET, b"RIFF....WAVEfake"])
+def test_speech_silence_and_undecodable_clips_get_none(clip, monkeypatch):
+    monkeypatch.setenv("GAIA_AUDIO_NOTE", "1")
+    assert not _note_in(_adapter(stock=True)._build_prompt(_clip_msgs(clip), enable_thinking=False, media=[]))
+
+
+def test_the_note_is_a_switch_away(monkeypatch):
+    monkeypatch.setenv("GAIA_AUDIO_NOTE", "0")
+    assert not _note_in(_adapter(stock=True)._build_prompt(_clip_msgs(NOISE), enable_thinking=False, media=[]))
+
+
+def test_text_prompts_never_classify(monkeypatch):
+    monkeypatch.setattr(backend, "_classify_clip", lambda d: (_ for _ in ()).throw(AssertionError("classified")))
+    _adapter(stock=True)._build_prompt(TEXT_MSGS, enable_thinking=False, media=[])
+
+
+def test_a_clip_is_classified_once_per_request(monkeypatch):
+    backend._DETECT_CACHE.clear()
+    from gaia_engine import audio_detect
+    calls = []
+    real = audio_detect.classify_audio
+    monkeypatch.setattr(audio_detect, "classify_audio", lambda d, **k: calls.append(1) or real(d, **k))
+    a = _routed({"speech": 0})
+    msgs = _clip_msgs(NOISE)
+    a._build_prompt(msgs, enable_thinking=False, media=[])
+    a._wants_ear(msgs)
+    assert len(calls) == 1
+
+
+def test_the_note_is_off_by_default(monkeypatch):
+    monkeypatch.delenv("GAIA_AUDIO_NOTE", raising=False)
+    assert not _note_in(_adapter(stock=True)._build_prompt(_clip_msgs(NOISE), enable_thinking=False, media=[]))

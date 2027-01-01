@@ -231,6 +231,7 @@ def test_the_kv_saved_is_the_text_saved(tmp_path, cdir):
     model.write_bytes(b"m")
     kv = KvHolding()
     a = _adapter(str(model), kv)
+    a.n_gpu_layers = 99   # yj81.1: on the CPU the re-read is skipped (test_cpp_continuity_cpu_skip_yj81)
     a._render_prompt = lambda messages, enable_thinking=True, media=None: messages[0]["content"]
     a.continuity_request(True)
     a._build_prompt([{"role": "user", "content": "the conversation"}])

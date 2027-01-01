@@ -383,6 +383,7 @@ class GaiaCppBackendAdapter:
 
         self.model_path = model_path
         self.tier = tier
+        self.n_gpu_layers = n_gpu_layers
 
         logger.info(
             "Loading GGUF via gaia_cpp: %s (gpu_layers=%d, ctx=%d, threads=%d, batch threads=%s)",
@@ -771,6 +772,25 @@ class GaiaCppBackendAdapter:
             return {"ok": False, "reason": "disabled"}
         self._pending_restore = None
         text, _ = self._carried_text()
+        if (text and text != (getattr(self, "_last_prompt", "") or "")
+                and not getattr(self, "n_gpu_layers", 0)
+                and os.environ.get("GAIA_CPP_CONTINUITY_REREAD_CPU", "0") != "1"):
+            # yj81.1: on the CPU the re-read is a full prefill when the live
+            # KV holds another request (14.7 s for 1934 tokens, inside a wake
+            # that was waiting on it). Keep the text; drop the old state so a
+            # mismatched one is never restored. The next load reads the text
+            # when it's first used, off the wake.
+            for ext in (".kvstate", ".adapters.json"):
+                try:
+                    os.remove(base + ext)
+                except OSError:
+                    pass
+            os.makedirs(os.path.dirname(base), exist_ok=True)
+            with open(base + ".prompt.txt", "w", encoding="utf-8") as f:
+                f.write(text)
+            logger.info("gaia_cpp: continuity text kept, KV not saved (CPU, live KV is another request; %d chars)",
+                        len(text))
+            return {"ok": False, "tokens": 0, "path": base, "reason": "text_only"}
         if text:
             # h87e bug 8: the live KV is whichever request ran last, often an
             # internal check after her turn, while the text is her turn's

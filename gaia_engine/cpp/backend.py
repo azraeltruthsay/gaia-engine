@@ -112,6 +112,20 @@ def _write_activation(tier: str, token: str, token_idx: int,
 # Native thought (Gemma 4's channel, Qwen3's <think>) -> reasoning_content.
 from gaia_engine.thoughts import split_thought_text as _split_thought_text  # noqa: E402
 
+_CHANNEL_OPEN = "<|channel>thought\n"   # Gemma 4's thought channel, as the prompt opens it
+
+
+def _reopen_thought(prompt: str, text: str) -> str:
+    """The generated text with the thought marker the prompt opened put back,
+    so the split sees it: <think> for ChatML, the channel for Gemma. Only the
+    opener the prompt wrote: a Gemma answer once got Qwen's <think> and was
+    all "thought" (8yyn)."""
+    if prompt.endswith("<think>\n") and "<think>" not in text[:20]:
+        return "<think>\n" + text
+    if prompt.endswith(_CHANNEL_OPEN) and "<|channel>" not in text[:20]:
+        return _CHANNEL_OPEN + text
+    return text
+
 
 def _media_bytes(part: dict) -> Optional[bytes]:
     """File bytes of an OpenAI-style image/audio content part, or None if the
@@ -1004,6 +1018,8 @@ class GaiaCppBackendAdapter:
         final_text = re.sub(r"<think>.*?</think>\s*", "", text.strip(), flags=re.DOTALL)
         if native_thinking and "</think>" in final_text:   # the opening <think> was the prompt's
             final_text = final_text.split("</think>", 1)[1].lstrip()
+        if prompt.endswith(_CHANNEL_OPEN):   # 8yyn: her thought channel, opened by the prompt
+            final_text = _split_thought_text(_reopen_thought(prompt, final_text))[1].strip()
 
         # Final SSE chunk with full message + usage
         if write_fn is not None:
@@ -1081,8 +1097,7 @@ class GaiaCppBackendAdapter:
         if text is None:
             self._log_reuse(result, prompt)
             text, p_tok, c_tok = result.text, result.prompt_tokens, result.completion_tokens
-        if native_thinking and enable_thinking and "<think>" not in text[:20]:
-            text = "<think>\n" + text    # the prompt opened it: give the split its marker
+        text = _reopen_thought(prompt, text)   # the prompt opened it: give the split its marker
 
         if result.hidden_states:
             try:
@@ -1495,7 +1510,13 @@ class GaiaCppBackendAdapter:
                 role = msg.get("role", "user")
                 content = msg.get("content", "")
                 parts.append(f"<|turn>{role}<turn|>\n{content}")
-            if enable_thinking:
+            if enable_thinking and native_thinking:
+                # 8yyn: open her thought channel, as ChatML opens <think>. The
+                # 12B Core has no thinking adapter and never opened it herself:
+                # her answer came back as an unclosed "thought" and was asked
+                # for again. Opened, she thinks, closes it and answers (3/3).
+                parts.append("<|turn>assistant<turn|>\n" + _CHANNEL_OPEN)
+            elif enable_thinking:
                 parts.append("<|turn>assistant<turn|>\n")
             else:
                 parts.append("<|turn>assistant<turn|>\n<|think|>\n\n<|think|>\n\n")
